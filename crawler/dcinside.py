@@ -2,7 +2,6 @@
 crawler/dcinside.py - 디시인사이드 갤러리 크롤러
 
 BaseCrawler를 상속하여 디시인사이드 갤러리를 크롤링합니다.
-워터마크 스캔 로직은 BaseCrawler.crawl()에서 처리되며,
 이 클래스는 페이지 파싱과 상세 크롤링만 담당합니다.
 """
 
@@ -34,7 +33,6 @@ class DCInsideCrawler(BaseCrawler):
     source_config 키:
         - gallery_id (str): 갤러리 ID (필수)
         - gallery_type (str): 'major' | 'minor' | 'mini' (기본: 'major')
-        - max_pages (int): 워터마크 스캔 시 최대 페이지 수 (기본: 50)
         - crawl_content (bool): 본문 크롤링 여부 (기본: False)
     """
 
@@ -45,11 +43,12 @@ class DCInsideCrawler(BaseCrawler):
         갤러리 목록 페이지를 파싱하여 게시글 리스트를 반환합니다.
         최신글(위) → 오래된 글(아래) 순서로 반환합니다.
         """
-        gallery_id = source_config["gallery_id"]
+        gallery_id = source_config.get("gallery_id")
         gallery_type = source_config.get("gallery_type", "major")
+        search_keyword = source_config.get("search_keyword") # Not used in current _list_url, but kept for future use
 
         url = self._list_url(gallery_id, page, gallery_type)
-        logger.info(f"  🔗 {gallery_id} 갤러리 페이지 {page} 요청")
+        logger.info(f"  Requesting {gallery_id} gallery page {page}")
 
         soup = self.request_page(url, extra_headers=_EXTRA_HEADERS)
         if not soup:
@@ -100,22 +99,24 @@ class DCInsideCrawler(BaseCrawler):
                 rec_text = rec_el.get_text(strip=True) if rec_el else "0"
                 recommend_count = int(rec_text) if rec_text.isdigit() else 0
 
-                posts.append({
-                    "post_no": post_no,
-                    "title": title,
-                    "author": author,
-                    "created_at": created_at,
-                    "view_count": view_count,
-                    "comment_count": comment_count,
-                    "recommend_count": recommend_count,
-                    "content": None,
-                })
+                posts.append(
+                    {
+                        "post_no": post_no,
+                        "title": title,
+                        "author": author,
+                        "created_at": created_at,
+                        "view_count": view_count,
+                        "comment_count": comment_count,
+                        "recommend_count": recommend_count,
+                        "content": None,
+                    }
+                )
 
             except Exception as e:
-                logger.warning(f"게시글 파싱 오류: {e}")
+                logger.warning(f"Error parsing post: {e}")
                 continue
 
-        logger.info(f"  ✅ {len(posts)}개 게시글 파싱 완료 (페이지 {page})")
+        logger.info(f"Parsed {len(posts)} posts (Page {page})")
         return posts
 
     def fetch_post_detail(self, post_no: int, source_config: dict) -> dict | None:
@@ -124,7 +125,7 @@ class DCInsideCrawler(BaseCrawler):
         gallery_type = source_config.get("gallery_type", "major")
 
         url = self._view_url(gallery_id, post_no, gallery_type)
-        logger.debug(f"  📝 게시글 상세 크롤링: #{post_no}")
+        logger.debug(f"  Fetching post details: #{post_no}")
 
         soup = self.request_page(url, extra_headers=_EXTRA_HEADERS)
         if not soup:
@@ -135,9 +136,9 @@ class DCInsideCrawler(BaseCrawler):
         content_el = soup.select_one(".write_div")
         if content_el:
             for img in content_el.find_all("img"):
-                img.replace_with("[이미지]")
+                img.replace_with("[Image]")
             for video in content_el.find_all(["video", "iframe"]):
-                video.replace_with("[동영상]")
+                video.replace_with("[Video]")
             result["content"] = content_el.get_text(separator="\n", strip=True)
         else:
             result["content"] = ""

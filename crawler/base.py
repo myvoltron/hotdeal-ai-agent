@@ -2,7 +2,6 @@
 crawler/base.py - 크롤러 추상화 레이어
 
 모든 커뮤니티 크롤러의 베이스 클래스와 레지스트리를 정의합니다.
-워터마크(Watermark) 스캔 방식으로 증분 크롤링을 수행합니다.
 """
 
 import time
@@ -26,24 +25,13 @@ DEFAULT_HEADERS = {
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
-# 워터마크 스캔 시 최대 페이지 제한 (무한 루프 방지)
-MAX_SCAN_PAGES = 50
-
 
 class BaseCrawler(ABC):
     """
     모든 커뮤니티 크롤러의 추상 베이스 클래스.
 
-    워터마크(Watermark) 스캔 방식:
-    1. DB에서 마지막으로 저장된 게시글 ID(last_saved_id)를 가져옴
-    2. 1페이지부터 목록을 파싱하며, post_id > last_saved_id인 글만 수집
-    3. post_id <= last_saved_id인 글을 만나면 즉시 중단
-    4. 해당 페이지 내에서 워터마크에 도달하지 못하면 다음 페이지로 계속
-
-    새로운 커뮤니티를 지원하려면:
-    1. source_type 클래스 변수 정의
-    2. parse_list_page() 메서드 구현
-    3. (선택) fetch_post_detail() 메서드 구현
+    가장 최신 N개 페이지를 크롤링하여 DB에 저장합니다.
+    중복되는 게시글은 DB에 저장하지 않습니다. 만약 중복되는 게시글이 threshold 개수 이상 발견되면, 스케줄링 주기를 늘려서 속도를 늦춥니다. 
     """
 
     source_type: str = ""  # 서브클래스에서 오버라이드
@@ -67,11 +55,11 @@ class BaseCrawler(ABC):
                 return BeautifulSoup(response.text, "lxml")
             except requests.RequestException as e:
                 logger.warning(
-                    f"요청 실패 (시도 {attempt + 1}/{max_retries}): {url} - {e}"
+                    f"Request failed (attempt {attempt + 1}/{max_retries}): {url} - {e}"
                 )
                 if attempt < max_retries - 1:
                     time.sleep(2 * (attempt + 1))
-        logger.error(f"요청 최종 실패: {url}")
+        logger.error(f"Request finally failed: {url}")
         return None
 
     @staticmethod
@@ -79,89 +67,60 @@ class BaseCrawler(ABC):
         """요청 간 랜덤 딜레이를 적용합니다 (차단 회피)."""
         time.sleep(random.uniform(min_sec, max_sec))
 
-    # ── 워터마크 스캔 크롤링 (핵심 로직) ──────────────────────────
+    # ── 핵심 로직 ──────────────────────────
 
-    def crawl(self, source_config: dict, last_saved_id: int = 0) -> list[dict]:
+    def crawl(self, source_config: dict, chunk: int = 3) -> list[dict]:
         """
-        워터마크 스캔 방식으로 크롤링을 수행합니다.
-
+        주어진 설정과 chunk(크롤링할 페이지 수)를 바탕으로 크롤링을 수행합니다.
+        
         Args:
-            source_config: DB의 crawl_sources.config JSON 설정.
-            last_saved_id: DB에 마지막으로 저장된 게시글 ID.
-                           0이면 전체 스캔 (max_pages 제한 적용).
-
+            source_config: 소스 설정 딕셔너리
+            chunk: 크롤링할 대상 페이지 수 (기본 3)
+            
         Returns:
-            list[dict]: 새로 수집된 게시글 리스트 (최신순).
+            list[dict]: 추출된 게시글 목록 (post_no, title, author, url 등)
         """
-        max_pages = source_config.get("max_pages", MAX_SCAN_PAGES)
-        crawl_content = source_config.get("crawl_content", False)
         new_posts = []
-        hit_watermark = False
 
         logger.info(
-            f"🔍 워터마크 스캔 시작: [{self.source_type}] "
-            f"last_saved_id={last_saved_id}"
+            f"Crawling started: [{self.source_type}] chunk={chunk}"
         )
 
-        for page in range(1, max_pages + 1):
-            logger.info(f"📄 페이지 {page} 파싱 중...")
+        for page in range(1, chunk + 1):
+            logger.info(f"Parsing page {page}...")
 
             # 서브클래스가 구현한 페이지 파싱
             page_posts = self.parse_list_page(page, source_config)
 
             if not page_posts:
-                logger.info(f"  📭 페이지 {page}: 게시글 없음 → 스캔 종료")
+                logger.info(f"  Page {page}: No posts found → Scan stopped")
                 break
 
             for post in page_posts:
-                current_id = int(post["post_no"])
-
-                if current_id > last_saved_id:
-                    # 새 글 → 수집
-                    new_posts.append(post)
-                else:
-                    # 워터마크 도달 → 즉시 중단
-                    logger.info(
-                        f"  🏁 워터마크 도달: post_no={current_id} "
-                        f"<= last_saved_id={last_saved_id} → 스캔 종료"
-                    )
-                    hit_watermark = True
-                    break
-
-            if hit_watermark:
-                break
+                new_posts.append(post)
 
             # 다음 페이지로 넘어가기 전 딜레이
-            logger.info(
-                f"  📄 페이지 {page} 완료: {len(page_posts)}개 확인, "
-                f"워터마크 미도달 → 다음 페이지"
-            )
-            self.delay(1.0, 3.0)
+            if page < chunk:
+                logger.info(
+                    f"  Page {page} done: {len(page_posts)} checked, "
+                    f"waiting for next page..."
+                )
+                self.delay(1.0, 3.0)
 
-        # 초기 상태(last_saved_id=0)에서 전체 스캔한 경우 알림
-        if last_saved_id == 0 and not hit_watermark:
-            logger.info(
-                f"  ℹ️  초기 스캔: {max_pages}페이지까지 수집 완료 "
-                f"(last_saved_id=0)"
-            )
-
-        # (선택) 본문 상세 크롤링
-        if crawl_content and new_posts:
-            logger.info(f"📝 상세 페이지 크롤링 시작 ({len(new_posts)}개)")
+        crawl_content = source_config.get("crawl_content", True)
+        if new_posts and crawl_content:
+            logger.info(f"Fetching post details ({len(new_posts)} items)")
             for i, post in enumerate(new_posts):
                 detail = self.fetch_post_detail(post["post_no"], source_config)
                 if detail:
                     post.update(detail)
 
                 if (i + 1) % 10 == 0:
-                    logger.info(f"  📊 상세 크롤링 진행: {i + 1}/{len(new_posts)}")
+                    logger.info(f"Fetching details progress: {i + 1}/{len(new_posts)}")
 
                 self.delay(1.0, 3.0)
 
-        logger.info(
-            f"✅ 워터마크 스캔 완료: 새 게시글 {len(new_posts)}개 수집 "
-            f"(워터마크 {'도달' if hit_watermark else '미도달'})"
-        )
+        logger.info(f"Scan complete: {len(new_posts)} new posts collected")
         return new_posts
 
     # ── 서브클래스 구현 필수 ──────────────────────────────────────
@@ -172,7 +131,6 @@ class BaseCrawler(ABC):
         게시판 목록의 특정 페이지를 파싱하여 게시글 리스트를 반환합니다.
 
         반환되는 게시글은 **위에서 아래 순서**(최신 → 오래된 순)로 정렬되어야 합니다.
-        이 순서가 워터마크 스캔의 정확성을 보장합니다.
 
         Args:
             page: 페이지 번호 (1부터 시작)
@@ -215,9 +173,13 @@ class CrawlerRegistry:
     def register(cls, crawler_class: type[BaseCrawler]):
         """크롤러 클래스를 레지스트리에 등록합니다."""
         if not crawler_class.source_type:
-            raise ValueError(f"{crawler_class.__name__}에 source_type이 정의되지 않았습니다")
+            raise ValueError(
+                f"{crawler_class.__name__}에 source_type이 정의되지 않았습니다"
+            )
         cls._crawlers[crawler_class.source_type] = crawler_class
-        logger.debug(f"크롤러 등록: {crawler_class.source_type} → {crawler_class.__name__}")
+        logger.debug(
+            f"Crawler registered: {crawler_class.source_type} → {crawler_class.__name__}"
+        )
         return crawler_class
 
     @classmethod
@@ -227,8 +189,7 @@ class CrawlerRegistry:
         if not crawler_class:
             available = ", ".join(cls._crawlers.keys()) or "없음"
             raise ValueError(
-                f"지원되지 않는 source_type: '{source_type}' "
-                f"(사용 가능: {available})"
+                f"Unsupported source_type: '{source_type}' (available: {available})"
             )
         return crawler_class()
 
