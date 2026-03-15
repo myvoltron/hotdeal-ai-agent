@@ -4,13 +4,10 @@ models.py - SQLAlchemy ORM 모델 정의
 database.py에서 분리된 데이터베이스 테이블 정의 모듈입니다.
 """
 
-from sqlalchemy import (
-    Column, Integer, BigInteger, String, Boolean, DateTime,
-    ForeignKey, Index
-)
-from sqlalchemy.orm import declarative_base, relationship
-from sqlalchemy.sql import func
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, Integer, String
 from sqlalchemy.dialects.mysql import JSON, MEDIUMTEXT, TEXT
+from sqlalchemy.orm import declarative_base
+from sqlalchemy.sql import func
 
 Base = declarative_base()
 
@@ -20,19 +17,19 @@ class CrawlSource(Base):
         Index("unique_source", "source_type", "source_id", unique=True),
         {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_unicode_ci'}
     )
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     source_type = Column(String(50), nullable=False)
     source_id = Column(String(100), nullable=False)
     name = Column(String(200))
     is_active = Column(Boolean, default=True)
-    
+
     # 스케줄링 & 크롤링 정책
     cron_schedule = Column(String(100), default="*/10 * * * *")
     original_cron_schedule = Column(String(100), nullable=True) # 동적 변경 전 원래 cron 패턴
     chunk = Column(Integer, default=3) # 한 번에 크롤링할 페이지 수 (기본 3페이지)
     duplicate_threshold = Column(Integer, default=20) # 스케줄 늘림을 판단할 중복 게시글 한계선
-    
+
     config = Column(JSON)
     last_crawled_at = Column(DateTime)
     created_at = Column(DateTime, server_default=func.now())
@@ -47,7 +44,7 @@ class Post(Base):
         Index("idx_scored", "is_scored"),
         {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_unicode_ci'}
     )
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     source_type = Column(String(50), nullable=False)
     source_id = Column(String(100), nullable=False)

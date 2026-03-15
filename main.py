@@ -10,27 +10,27 @@ import logging
 import signal
 import sys
 
-from database.database import (
-    create_database_if_not_exists,
-    create_tables,
-    add_source,
-    get_active_sources,
-    insert_posts_bulk,
-    update_source_last_crawled,
-    update_source_cron,
-)
-from crawler import CrawlerRegistry
-
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
+
+from crawler import CrawlerRegistry
+from database.database import (
+    add_source,
+    create_database_if_not_exists,
+    create_tables,
+    get_active_sources,
+    insert_posts_bulk,
+    update_source_cron,
+    update_source_last_crawled,
+)
 
 # 전역 스케줄러 인스턴스 (동적 스케줄링 용)
 scheduler = None
 
 # 새로 추가된 파이프라인
-from pipeline.scoring import run_scoring_pipeline
 from pipeline.report import generate_and_queue_report
+from pipeline.scoring import run_scoring_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ def _slow_down_cron(cron_expr):
 def run_crawl_source(source):
     """가장 최근 N 페이지(chunk)에 닿을 때까지 크롤링함."""
     global scheduler
-    
+
     source_type = source["source_type"]
     source_id = source["source_id"]
     config = source.get("config", {})
@@ -112,20 +112,20 @@ def run_crawl_source(source):
             duplicates = insert_posts_bulk(source_type, source_id, posts)
             update_source_last_crawled(source_type, source_id)
             print(f"Collected {len(posts)} new posts (Found {duplicates} duplicates)")
-            
+
             # 동적 스케줄링 로직
             job_id = f"{source_type}_{source_id}"
-            
+
             if duplicates >= duplicate_threshold:
                 if not original_cron:
                     original_cron = current_cron
-                
+
                 new_cron = _slow_down_cron(current_cron)
                 if current_cron != new_cron:
                     update_source_cron(source_id, new_cron, original_cron)
                     source["cron_schedule"] = new_cron
                     source["original_cron_schedule"] = original_cron
-                    
+
                     if scheduler and scheduler.get_job(job_id):
                         scheduler.reschedule_job(job_id, trigger=CronTrigger(**_parse_cron(new_cron)))
                         print(f"Extending crawl interval due to many duplicates ({duplicates}): {current_cron} -> {new_cron}")
@@ -133,7 +133,7 @@ def run_crawl_source(source):
                 if original_cron and current_cron != original_cron:
                     update_source_cron(source_id, original_cron, original_cron)
                     source["cron_schedule"] = original_cron
-                    
+
                     if scheduler and scheduler.get_job(job_id):
                         scheduler.reschedule_job(job_id, trigger=CronTrigger(**_parse_cron(original_cron)))
                         print(f"Restoring crawl interval due to new posts (duplicates {duplicates}): -> {original_cron}")
@@ -192,7 +192,7 @@ def start_scheduler():
 
     # 텔레그램 봇 시작 (별도 스레드)
     try:
-        from bot.telegram_bot import start_bot_in_thread, process_report_queue
+        from bot.telegram_bot import process_report_queue, start_bot_in_thread
 
         start_bot_in_thread()
         print("Telegram bot started (Background thread)")
@@ -243,7 +243,7 @@ def start_scheduler():
         name="hotdeal markdown report generator",
         replace_existing=True,
     )
-        
+
     # 텔레그램 큐 프로세서 (1분 간격)
     if process_report_queue:
         scheduler.add_job(

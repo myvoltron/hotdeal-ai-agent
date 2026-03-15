@@ -6,17 +6,16 @@ database.py - SQLAlchemy ORM 데이터베이스 관리 모듈
 
 import json
 import os
-from datetime import datetime
-from dotenv import load_dotenv
+import urllib.parse
 
+from dotenv import load_dotenv
 from sqlalchemy import create_engine
+from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.sql import func
-from sqlalchemy.dialects.mysql import insert
 
-from .models import Base, CrawlSource, Post, UserKeyword, Report
+from .models import Base, CrawlSource, Post, Report, UserKeyword
 
-import urllib.parse
 load_dotenv()
 
 MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")
@@ -115,7 +114,7 @@ def insert_posts_bulk(source_type, source_id, posts_data):
     """
     if not posts_data:
         return 0
-    
+
     with SessionLocal() as db:
         # DB에 이미 존재하는 post_no 목록 파악하여 중복 게시글 개수를 셉니다.
         post_nos = [str(p.get("post_no", "")) for p in posts_data if p.get("post_no")]
@@ -142,7 +141,7 @@ def insert_posts_bulk(source_type, source_id, posts_data):
                 "comment_count": p.get("comment_count", 0),
                 "recommend_count": p.get("recommend_count", 0),
             })
-            
+
         stmt = insert(Post).values(values_to_insert)
         stmt = stmt.on_duplicate_key_update(
             title=stmt.inserted.title,
@@ -155,7 +154,7 @@ def insert_posts_bulk(source_type, source_id, posts_data):
         )
         db.execute(stmt)
         db.commit()
-        
+
         print(f"  Saved {len(posts_data)} posts (Upsert). Duplicates detected: {duplicates}")
         return duplicates
 

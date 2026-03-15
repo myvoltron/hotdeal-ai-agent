@@ -9,12 +9,12 @@ report.py - AI 스케줄링 보고서 생성 모듈
 
 import logging
 import os
+
 from dotenv import load_dotenv
-
-from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_google_genai import ChatGoogleGenerativeAI
 
-from database.database import get_unreported_hotdeals, mark_posts_reported, insert_pending_report
+from database.database import get_unreported_hotdeals, insert_pending_report, mark_posts_reported
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -54,14 +54,14 @@ def generate_and_queue_report():
     (스케줄러에서 2시간 주기 등으로 호출됨)
     """
     logger.info("Starting report generation agent")
-    
+
     posts = get_unreported_hotdeals()
     if not posts:
         logger.info("  No new hotdeals (Level >= 2) for reporting.")
         return
-        
+
     logger.info(f"  Generating report based on {len(posts)} new hotdeals...")
-    
+
     deals_text_lines = []
     for p in posts:
         title = p.get('title', '')
@@ -69,25 +69,25 @@ def generate_and_queue_report():
         content_preview = (p.get('content') or '').replace('\n', ' ')[:100]
         level = p.get('level', 2)
         deals_text_lines.append(f"- [Level {level}] {title} (내용: {content_preview}...)")
-        
+
     deals_text = "\n".join(deals_text_lines)
-    
+
     try:
         chain = _get_report_chain()
         result = chain.invoke({"deals_text": deals_text})
         report_content = result.content
-        
+
         # 큐에 저장 (status = 'pending')
         insert_pending_report(report_content, deal_count=len(posts))
-        
+
         # 게시글 상태 업데이트
         post_ids = [p['id'] for p in posts]
         mark_posts_reported(post_ids)
-        
+
         logger.info(f"  Report generation complete and queued! (deals included: {len(posts)})")
     except Exception as e:
         logger.error(f"  Report generation or queuing failed: {e}")
-        
+
     logger.info("Report generation agent complete")
 
 if __name__ == "__main__":

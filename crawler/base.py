@@ -4,9 +4,9 @@ crawler/base.py - 크롤러 추상화 레이어
 모든 커뮤니티 크롤러의 베이스 클래스와 레지스트리를 정의합니다.
 """
 
-import time
-import random
 import logging
+import random
+import time
 from abc import ABC, abstractmethod
 
 import requests

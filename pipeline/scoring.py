@@ -11,11 +11,11 @@ import logging
 import os
 import re
 from typing import List
-from dotenv import load_dotenv
 
-from pydantic import BaseModel, Field
-from langchain_google_genai import ChatGoogleGenerativeAI
+from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_google_genai import ChatGoogleGenerativeAI
+from pydantic import BaseModel, Field
 
 from database.database import get_unscored_posts, update_post_scores
 
@@ -56,7 +56,7 @@ def _get_chain():
     )
 
     prompt = ChatPromptTemplate.from_messages([
-        ("system", 
+        ("system",
          "너는 핫딜 커뮤니티의 게시글들을 읽고, 진짜 유용한 할인 정보인지 판별하는 채점관이야. "
          "주어진 여러 개의 게시글 정보들을 꼼꼼히 읽고, 각 게시글의 할인 정보 유용성을 0~3 레벨로 평가해. "
          "\n\n평가 기준:"
@@ -99,25 +99,25 @@ def run_scoring_pipeline():
     # 2. 2차 LLM 배치 채점
     if to_llm_posts:
         logger.info(f"  Requesting LLM batch scoring for {len(to_llm_posts)} posts...")
-        
+
         posts_text_lines = []
         for post in to_llm_posts:
             p_title = post["title"] or ""
             p_content = post["content"] or ""
             p_content = p_content.replace('\n', ' ')[:500]  # 비용/토큰 최적화를 위해 일부만
             posts_text_lines.append(f"[ID: {post['id']}] 제목: {p_title} | 본문: {p_content}")
-            
+
         posts_text = "\n\n".join(posts_text_lines)
-        
+
         try:
             chain = _get_chain()
             result: BatchScoringResult = chain.invoke({"posts_text": posts_text})
-            
+
             # 반환된 scores들을 최종 점수에 반영
             for score in result.scores:
                 logger.info(f"  #{score.post_id} LLM scoring complete: Level {score.level}")
                 final_scores.append({"post_id": score.post_id, "level": score.level})
-                
+
         except Exception as e:
             logger.error(f"  Error during LLM batch scoring: {e}")
             # 에러가 난 경우에도 일단 LLM에 보냈던 글들을 재처리 방지를 위해 level 0 처리
@@ -128,7 +128,7 @@ def run_scoring_pipeline():
     if final_scores:
         update_post_scores(final_scores)
         logger.info(f"  DB scores updated for {len(final_scores)} posts")
-        
+
     logger.info("Hotdeal batch scoring pipeline complete")
 
 if __name__ == "__main__":

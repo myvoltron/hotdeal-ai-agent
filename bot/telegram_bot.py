@@ -16,8 +16,8 @@ Usage:
 
 import asyncio
 import logging
-import sys
 import os
+import sys
 
 # 프로젝트 루트 디렉토리를 sys.path에 추가 (직접 실행 시 모듈 참조를 위함)
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,20 +27,19 @@ from telegram import Update
 from telegram.ext import (
     Application,
     CommandHandler,
+    ContextTypes,
     MessageHandler,
     filters,
-    ContextTypes,
 )
 
 from database.database import (
+    add_keyword,
     create_database_if_not_exists,
     create_tables,
-    add_keyword,
-    remove_keyword,
     get_keywords_by_chat,
-    get_all_keywords_with_chat_ids,
     get_pending_reports,
     mark_report_sent,
+    remove_keyword,
     search_deals,
 )
 
@@ -136,32 +135,32 @@ def process_report_queue():
     1분 주기 스케줄러에서 비동기로 호출되어 'pending' 상태의 보고서를 전송합니다.
     """
     logger.info("Starting Telegram report queue processing")
-    
+
     pending_reports = get_pending_reports()
     if not pending_reports:
         return
-        
+
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not chat_id:
         logger.warning("TELEGRAM_CHAT_ID not set, unable to send report")
         return
-        
+
     for report in pending_reports:
         msg = f"*핫딜 브리핑* ({report['deal_count']}개 딜)\n\n" + report['report_content']
-        
+
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
                 asyncio.ensure_future(_send_message_async(int(chat_id), msg))
             else:
                 loop.run_until_complete(_send_message_async(int(chat_id), msg))
-                
+
             # 성공 시 sent 상태로 변경
             mark_report_sent(report["id"])
             logger.info(f"Report(ID: {report['id']}) sent and marked as 'sent'!")
         except Exception as e:
             logger.error(f"Error sending report: {e}")
-            
+
     logger.info("Telegram report queue processing complete")
 
 
@@ -178,9 +177,8 @@ def _get_agent():
     if _agent_executor is not None:
         return _agent_executor
 
-    from langchain_google_genai import ChatGoogleGenerativeAI
-    from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
     from langchain_core.tools import tool
+    from langchain_google_genai import ChatGoogleGenerativeAI
     from langgraph.prebuilt import create_react_agent
 
     @tool
