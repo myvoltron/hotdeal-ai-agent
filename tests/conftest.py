@@ -55,7 +55,11 @@ def test_settings() -> Settings:
 
 
 @pytest.fixture
-def repo(test_settings: Settings) -> HotdealRepository:
+def repo(test_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> HotdealRepository:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
     with mock_aws():
         yield create_repository(test_settings, init_db=True, seed_defaults=True)
 

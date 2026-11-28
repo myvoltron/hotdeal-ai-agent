@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
 
 from collector.dcinside import DCInsideCollector
 from collector.naver_cafe import NaverCafeCollector, strip_cafe_boilerplate
-from collector.sync_deals import collect_sources
+from collector.sync_deals import DEFAULT_INGEST_BATCH_SIZE, IngestApiClient, collect_sources
+from shared.config import get_settings
 from shared.schemas import RawPost
 
 
@@ -177,3 +182,33 @@ def test_collect_sources_runs_in_parallel_and_isolates_errors():
         collector_factory=lambda s: _FakeCollector(s["source_id"], should_fail=(s["source_id"] == "dc_chicken")),
     )
     assert [p.source for p in posts_partial] == ["naver_cafe"]
+
+
+def test_ingest_api_client_send_posts_default_batch_chunking(monkeypatch: pytest.MonkeyPatch):
+    sent_sizes: list[int] = []
+
+    def fake_post(url: str, json: dict[str, object]) -> SimpleNamespace:
+        posts = json["posts"]
+        assert isinstance(posts, list)
+        sent_sizes.append(len(posts))
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"accepted": len(posts)})
+
+    cfg = replace(get_settings(), ingest_api_url="https://api.example.com/ingest", ingest_api_key="secret")
+    posts = [
+        RawPost(
+            source="dc_chicken",
+            source_post_id=str(i),
+            title=f"딜 {i}",
+            post_url=f"https://example.com/{i}",
+            posted_at="2026-11-28T12:00:00+09:00",
+        )
+        for i in range(DEFAULT_INGEST_BATCH_SIZE * 2 + 5)
+    ]
+
+    with IngestApiClient(cfg) as api:
+        monkeypatch.setattr(api._client, "post", fake_post)
+        accepted = api.send_posts(posts)
+
+    assert DEFAULT_INGEST_BATCH_SIZE == 20
+    assert sent_sizes == [20, 20, 5]
+    assert accepted == 45

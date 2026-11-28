@@ -59,7 +59,8 @@ class _TableSpec:
 def get_dynamodb_resource(settings: Settings | None = None) -> Any:
     """로컬 Docker DynamoDB 또는 AWS DynamoDB 리소스를 반환합니다.
 
-    DYNAMODB_ENDPOINT 환경변수가 비어 있으면 실제 AWS DynamoDB에 연결됩니다.
+    DYNAMODB_ENDPOINT 환경변수가 비어 있으면 실제 AWS DynamoDB에 연결되며,
+    IAM Role · STS(AWS_SESSION_TOKEN 포함) · 프로필 등 boto3 기본 자격증명 체인을 사용합니다.
     """
     cfg = settings or get_settings()
     kwargs: dict[str, Any] = {"region_name": cfg.aws_region}
@@ -70,9 +71,9 @@ def get_dynamodb_resource(settings: Settings | None = None) -> Any:
             read_timeout=10,
             retries={"max_attempts": 2},
         )
-    if cfg.aws_access_key_id and cfg.aws_secret_access_key:
-        kwargs["aws_access_key_id"] = cfg.aws_access_key_id
-        kwargs["aws_secret_access_key"] = cfg.aws_secret_access_key
+        if cfg.aws_access_key_id and cfg.aws_secret_access_key:
+            kwargs["aws_access_key_id"] = cfg.aws_access_key_id
+            kwargs["aws_secret_access_key"] = cfg.aws_secret_access_key
     return boto3.resource("dynamodb", **kwargs)
 
 

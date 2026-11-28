@@ -6,11 +6,13 @@ import base64
 from dataclasses import replace
 from datetime import datetime
 
+import pytest
 from fastapi.testclient import TestClient
 from google.genai import types
 
 from backend.api_server import create_app
 from backend.db import HotdealRepository
+from backend.db.client import get_dynamodb_resource
 from backend.services.briefing import is_quiet_hours, run_briefing, run_threshold_briefing
 from backend.services.chat_agent import HotdealChatService
 from backend.services.refiner import DealRefinerService
@@ -402,3 +404,36 @@ def test_ingest_and_sources_api(repo: HotdealRepository, telegram: FakeTelegram,
         r_ok = client.post("/ingest", json=payload, headers={"X-API-Key": "test-key"})
         assert r_ok.status_code == 202
         assert r_ok.json() == {"accepted": 1, "queued_ids": ["dc_chicken#555"]}
+
+
+def test_get_dynamodb_resource_uses_default_chain_on_aws_and_explicit_keys_locally(
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    captured: list[dict[str, object]] = []
+
+    def fake_resource(service: str, **kwargs: object) -> dict[str, object]:
+        captured.append({"service": service, **kwargs})
+        return {"ok": True}
+
+    monkeypatch.setattr("backend.db.client.boto3.resource", fake_resource)
+
+    aws_cfg = replace(
+        test_settings,
+        dynamodb_endpoint=None,
+        aws_access_key_id="ASIA_TEMP_KEY",
+        aws_secret_access_key="TEMP_SECRET",
+    )
+    get_dynamodb_resource(aws_cfg)
+    assert captured[-1] == {"service": "dynamodb", "region_name": "ap-northeast-2"}
+
+    local_cfg = replace(
+        test_settings,
+        dynamodb_endpoint="http://localhost:8000",
+        aws_access_key_id="local",
+        aws_secret_access_key="local",
+    )
+    get_dynamodb_resource(local_cfg)
+    assert captured[-1]["endpoint_url"] == "http://localhost:8000"
+    assert captured[-1]["aws_access_key_id"] == "local"
+    assert captured[-1]["aws_secret_access_key"] == "local"

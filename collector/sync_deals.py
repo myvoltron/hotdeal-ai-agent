@@ -26,6 +26,9 @@ from shared.schemas import IngestBatchRequest, RawPost
 
 logger = logging.getLogger(__name__)
 
+# API Gateway HTTP API 10MB 페이로드 상한을 고려한 이미지 포함 배치 전송 기본 크기
+DEFAULT_INGEST_BATCH_SIZE = 20
+
 
 class IngestApiClient:
     """로컬 Edge 수집기 <-> 백엔드 FastAPI(GET /sources, POST /ingest) HTTP 클라이언트."""
@@ -52,7 +55,7 @@ class IngestApiClient:
                 return [dict(s) for s in DEFAULT_CRAWL_SOURCES]
             raise
 
-    def send_posts(self, posts: list[RawPost], batch_size: int = 100) -> int:
+    def send_posts(self, posts: list[RawPost], batch_size: int = DEFAULT_INGEST_BATCH_SIZE) -> int:
         total_accepted = 0
         for i in range(0, len(posts), batch_size):
             req = IngestBatchRequest(posts=posts[i : i + batch_size])
