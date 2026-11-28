@@ -1,0 +1,439 @@
+"""DynamoDB 데이터 접근 계층 (posts / deals / filter_rules / crawl_sources)."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterator
+from decimal import Decimal
+from typing import Any
+
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+from backend.db.client import STATUS_EXPIRES_INDEX, ensure_tables_exist, get_dynamodb_resource
+from shared.config import Settings, get_settings, now_kst_iso
+from shared.defaults import DEFAULT_BLOCK_RULES, DEFAULT_CRAWL_SOURCES
+from shared.domain import matches_keyword, merge_deal_fields
+from shared.schemas import DealRecord, PostRecord
+
+logger = logging.getLogger(__name__)
+
+
+def _normalize_decimals(obj: Any) -> Any:
+    """DynamoDB Decimal 값을 일반 int/float으로 변환합니다."""
+    if isinstance(obj, Decimal):
+        return int(obj) if obj % 1 == 0 else float(obj)
+    if isinstance(obj, list):
+        return [_normalize_decimals(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _normalize_decimals(v) for k, v in obj.items()}
+    return obj
+
+
+class HotdealRepository:
+    """4개 DynamoDB 테이블(posts, deals, filter_rules, crawl_sources) 리포지토리."""
+
+    def __init__(self, dynamodb: Any | None = None, settings: Settings | None = None):
+        self.settings = settings or get_settings()
+        self.dynamodb = dynamodb or get_dynamodb_resource(self.settings)
+        self.posts_table = self.dynamodb.Table(self.settings.posts_table)
+        self.deals_table = self.dynamodb.Table(self.settings.deals_table)
+        self.filter_rules_table = self.dynamodb.Table(self.settings.filter_rules_table)
+        self.crawl_sources_table = self.dynamodb.Table(self.settings.crawl_sources_table)
+
+    # ── 공통 DynamoDB 헬퍼 ───────────────────────────────────────────
+
+    @staticmethod
+    def _get_item(table: Any, key: dict[str, Any]) -> dict[str, Any] | None:
+        item = table.get_item(Key=key).get("Item")
+        return _normalize_decimals(item) if item else None
+
+    @staticmethod
+    def _put_if_absent(table: Any, item: dict[str, Any], key_attr: str) -> bool:
+        try:
+            table.put_item(Item=item, ConditionExpression=f"attribute_not_exists({key_attr})")
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    @staticmethod
+    def _iter_items(op: Callable[..., dict[str, Any]], **params: Any) -> Iterator[dict[str, Any]]:
+        """query/scan 페이지네이션을 공통 처리하며 Decimal 정규화된 항목을 순회합니다."""
+        last_key: dict[str, Any] | None = None
+        while True:
+            req = dict(params)
+            if last_key:
+                req["ExclusiveStartKey"] = last_key
+            res = op(**req)
+            for raw in res.get("Items", []):
+                yield _normalize_decimals(raw)
+            last_key = res.get("LastEvaluatedKey")
+            if not last_key:
+                break
+
+    # ── posts (원본 · 반응지표 · 판정 기록) ──────────────────────────
+
+    def get_post(self, post_id: str) -> dict[str, Any] | None:
+        return self._get_item(self.posts_table, {"post_id": post_id})
+
+    def upsert_post(self, post: PostRecord) -> None:
+        self.posts_table.put_item(Item=post.to_dynamodb_item())
+
+    def update_post_engagement(
+        self,
+        post_id: str,
+        like_count: int,
+        view_count: int,
+        comment_count: int,
+        comments: list[str],
+        last_seen_at: str | None = None,
+    ) -> None:
+        """LLM 호출 없이 기존 게시글의 반응 지표(좋아요/조회수/댓글수)만 갱신합니다."""
+        self.posts_table.update_item(
+            Key={"post_id": post_id},
+            UpdateExpression=(
+                "SET like_count = :lc, view_count = :vc, comment_count = :cc, comments = :cmts, last_seen_at = :ts"
+            ),
+            ExpressionAttributeValues={
+                ":lc": int(like_count),
+                ":vc": int(view_count),
+                ":cc": int(comment_count),
+                ":cmts": comments[:20],
+                ":ts": last_seen_at or now_kst_iso(),
+            },
+        )
+
+    # ── deals (순수 정제 핫딜 영구 저장소) ────────────────────────────
+
+    def get_deal(self, deal_id: str) -> dict[str, Any] | None:
+        return self._get_item(self.deals_table, {"deal_id": deal_id})
+
+    def save_deal(self, deal: DealRecord) -> bool:
+        """중복 deal_id는 무시(Idempotency)하며 신규 정제 딜을 저장합니다."""
+        return self._put_if_absent(self.deals_table, deal.to_dynamodb_item(), "deal_id")
+
+    def update_deal_metrics(self, deal_id: str, like_count: int, view_count: int, comment_count: int) -> None:
+        """연결된 원본 글의 반응지표가 증가했을 때 대표 딜 지표를 0원으로 갱신합니다."""
+        existing = self.get_deal(deal_id)
+        if not existing:
+            return
+        new_like = max(int(existing.get("max_like_count", 0)), int(like_count))
+        new_view = max(int(existing.get("max_view_count", 0)), int(view_count))
+        new_cmt = max(int(existing.get("max_comment_count", 0)), int(comment_count))
+        if (
+            new_like == existing.get("max_like_count", 0)
+            and new_view == existing.get("max_view_count", 0)
+            and new_cmt == existing.get("max_comment_count", 0)
+        ):
+            return
+        self.deals_table.update_item(
+            Key={"deal_id": deal_id},
+            UpdateExpression=(
+                "SET max_like_count = :ml, max_view_count = :mv, max_comment_count = :mc, updated_at = :ts"
+            ),
+            ExpressionAttributeValues={
+                ":ml": new_like,
+                ":mv": new_view,
+                ":mc": new_cmt,
+                ":ts": now_kst_iso(),
+            },
+        )
+
+    def merge_duplicate_deal(self, deal_id: str, incoming: DealRecord) -> dict[str, Any] | None:
+        """N:1 중복 후보를 기존 대표 딜에 단건 GET+PUT으로 병합합니다."""
+        existing = self.get_deal(deal_id)
+        if not existing:
+            return None
+
+        updates = merge_deal_fields(existing, incoming.model_dump(), updated_at=now_kst_iso())
+        existing.update(updates)
+        cleaned = {k: v for k, v in existing.items() if v is not None}
+        self.deals_table.put_item(Item=cleaned)
+        return cleaned
+
+    def get_active_deals(
+        self,
+        now_iso: str | None = None,
+        category: str | None = None,
+        keyword: str | None = None,
+        only_unbriefed: bool = False,
+        sort_by: str = "expires",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """StatusExpiresIndex(GSI)로 현재 유효한(ACTIVE & expires_at > now) 순수 핫딜을 조회합니다."""
+        cutoff = now_iso or now_kst_iso()
+        items: list[dict[str, Any]] = []
+        for item in self._iter_items(
+            self.deals_table.query,
+            IndexName=STATUS_EXPIRES_INDEX,
+            KeyConditionExpression=Key("status").eq("ACTIVE") & Key("expires_at").gt(cutoff),
+            ScanIndexForward=True,
+        ):
+            if only_unbriefed and item.get("briefed", False):
+                continue
+            if category and item.get("category") != category:
+                continue
+            if keyword and not matches_keyword(item, keyword):
+                continue
+            items.append(item)
+            if sort_by == "expires" and len(items) >= limit:
+                return items
+
+        if sort_by == "popular":
+            items.sort(
+                key=lambda d: (
+                    -(int(d.get("max_like_count", 0)) + int(d.get("mention_count", 1)) * 5),
+                    d.get("expires_at", ""),
+                )
+            )
+        elif sort_by == "recent":
+            items.sort(key=lambda d: str(d.get("created_at") or d.get("posted_at") or ""), reverse=True)
+        return items[:limit]
+
+    def expire_overdue_deals(self, now_iso: str | None = None) -> int:
+        """StatusExpiresIndex에서 expires_at <= now 인 ACTIVE 항목을 EXPIRED로 전환합니다."""
+        cutoff = now_iso or now_kst_iso()
+        ts = now_kst_iso()
+        expired_count = 0
+        for item in self._iter_items(
+            self.deals_table.query,
+            IndexName=STATUS_EXPIRES_INDEX,
+            KeyConditionExpression=Key("status").eq("ACTIVE") & Key("expires_at").lte(cutoff),
+            ProjectionExpression="deal_id",
+        ):
+            self.deals_table.update_item(
+                Key={"deal_id": item["deal_id"]},
+                UpdateExpression="SET #st = :expired, updated_at = :ts",
+                ExpressionAttributeNames={"#st": "status"},
+                ExpressionAttributeValues={":expired": "EXPIRED", ":ts": ts},
+            )
+            expired_count += 1
+        return expired_count
+
+    def mark_deals_briefed(self, deal_ids: list[str]) -> None:
+        for deal_id in deal_ids:
+            self.deals_table.update_item(
+                Key={"deal_id": deal_id},
+                UpdateExpression="SET briefed = :true",
+                ExpressionAttributeValues={":true": True},
+            )
+
+    def search_past_deals(self, keyword: str, limit: int = 20) -> list[dict[str, Any]]:
+        """순수 deals 테이블에서 EXPIRED 포함 영구 이력을 키워드로 검색해 최신순으로 반환합니다."""
+        kw = keyword.strip()
+        if not kw:
+            return []
+        matched = [
+            item
+            for item in self._iter_items(self.deals_table.scan)
+            if matches_keyword(item, kw)
+        ]
+        matched.sort(key=lambda d: d.get("posted_at", ""), reverse=True)
+        return matched[:limit]
+
+    # ── filter_rules (1차 필터 동적 차단 규칙 & 반자동 학습) ───────────
+
+    def ensure_default_filter_rules(self) -> int:
+        """초기 기본 차단 규칙을 seed합니다 (이미 존재하거나 REJECTED/DISABLED면 덮어쓰지 않음)."""
+        created = 0
+        now_iso = now_kst_iso()
+        for keyword, reason in DEFAULT_BLOCK_RULES:
+            item = {
+                "rule_type": "BLOCK_TITLE",
+                "keyword": keyword,
+                "status": "ACTIVE",
+                "source": "SEED",
+                "reason": reason,
+                "sample_titles": [],
+                "hit_count": 0,
+                "suggested_hits": 0,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            if self._put_if_absent(self.filter_rules_table, item, "keyword"):
+                created += 1
+        if created:
+            logger.info("Seeded %d default BLOCK_TITLE filter rule(s).", created)
+        return created
+
+    def get_filter_rule(self, keyword: str, rule_type: str = "BLOCK_TITLE") -> dict[str, Any] | None:
+        return self._get_item(self.filter_rules_table, {"rule_type": rule_type, "keyword": keyword.strip()})
+
+    def list_filter_rules(self, rule_type: str = "BLOCK_TITLE", status: str | None = None) -> list[dict[str, Any]]:
+        """rule_type별 차단 규칙을 조회합니다 (status 미지정 시 전체)."""
+        return [
+            item
+            for item in self._iter_items(
+                self.filter_rules_table.query,
+                KeyConditionExpression=Key("rule_type").eq(rule_type),
+            )
+            if not status or item.get("status") == status
+        ]
+
+    def upsert_filter_rule(
+        self,
+        keyword: str,
+        status: str = "ACTIVE",
+        source: str = "MANUAL",
+        reason: str = "",
+        sample_titles: list[str] | None = None,
+        suggested_hits: int = 0,
+        rule_type: str = "BLOCK_TITLE",
+    ) -> None:
+        """차단 규칙을 등록하거나 갱신합니다."""
+        kw = keyword.strip()
+        if not kw:
+            return
+        existing = self.get_filter_rule(kw, rule_type=rule_type) or {}
+        now_iso = now_kst_iso()
+        samples = sample_titles if sample_titles is not None else existing.get("sample_titles", [])
+        self.filter_rules_table.put_item(
+            Item={
+                "rule_type": rule_type,
+                "keyword": kw,
+                "status": status,
+                "source": source,
+                "reason": reason or existing.get("reason", ""),
+                "sample_titles": list(samples)[:5],
+                "hit_count": int(existing.get("hit_count", 0)),
+                "suggested_hits": int(suggested_hits or existing.get("suggested_hits", 0)),
+                "created_at": str(existing.get("created_at") or now_iso),
+                "updated_at": now_iso,
+            }
+        )
+
+    def suggest_filter_rule(
+        self,
+        keyword: str,
+        reason: str,
+        sample_titles: list[str],
+        suggested_hits: int,
+        rule_type: str = "BLOCK_TITLE",
+    ) -> bool:
+        """AI가 제안한 차단 후보를 PENDING으로 저장합니다. 이미 ACTIVE/REJECTED/DISABLED면 무시합니다."""
+        kw = keyword.strip()
+        if not kw:
+            return False
+        existing = self.get_filter_rule(kw, rule_type=rule_type)
+        if existing and existing.get("status") in ("ACTIVE", "REJECTED", "DISABLED"):
+            return False
+        self.upsert_filter_rule(
+            keyword=kw,
+            status="PENDING",
+            source="AI_SUGGESTED",
+            reason=reason,
+            sample_titles=sample_titles[:5],
+            suggested_hits=suggested_hits,
+            rule_type=rule_type,
+        )
+        return True
+
+    def set_filter_rule_status(
+        self,
+        keyword: str,
+        status: str,
+        rule_type: str = "BLOCK_TITLE",
+        reason: str = "",
+    ) -> bool:
+        """규칙 상태를 변경합니다 (PENDING -> ACTIVE 승인, REJECTED 거절, DISABLED 비활성화)."""
+        kw = keyword.strip()
+        existing = self.get_filter_rule(kw, rule_type=rule_type)
+        if not existing:
+            if status == "ACTIVE":
+                self.upsert_filter_rule(
+                    keyword=kw,
+                    status="ACTIVE",
+                    source="MANUAL",
+                    reason=reason,
+                    rule_type=rule_type,
+                )
+                return True
+            return False
+        expr = "SET #st = :st, updated_at = :ts"
+        values: dict[str, Any] = {":st": status, ":ts": now_kst_iso()}
+        if reason:
+            expr += ", reason = :rsn"
+            values[":rsn"] = reason
+        self.filter_rules_table.update_item(
+            Key={"rule_type": rule_type, "keyword": kw},
+            UpdateExpression=expr,
+            ExpressionAttributeNames={"#st": "status"},
+            ExpressionAttributeValues=values,
+        )
+        return True
+
+    def increment_filter_rule_hit(self, keyword: str, rule_type: str = "BLOCK_TITLE") -> None:
+        """1차 필터에서 실제로 차단된 누적 횟수를 1 증가시킵니다."""
+        try:
+            self.filter_rules_table.update_item(
+                Key={"rule_type": rule_type, "keyword": keyword},
+                UpdateExpression="ADD hit_count :one SET updated_at = :ts",
+                ExpressionAttributeValues={":one": 1, ":ts": now_kst_iso()},
+            )
+        except Exception as exc:
+            logger.debug("Failed to increment hit_count for rule '%s': %s", keyword, exc)
+
+    def list_llm_rejected_posts(self, since_iso: str, limit: int = 300) -> list[dict[str, Any]]:
+        """1차 필터를 통과해 Gemini 비용을 썼지만 최종적으로 is_deal=False였던 최근 글을 조회합니다."""
+        items = [
+            item
+            for item in self._iter_items(self.posts_table.scan)
+            if not item.get("is_deal", False)
+            and not item.get("skip_reason")
+            and str(item.get("posted_at") or "") >= since_iso
+        ]
+        items.sort(key=lambda p: p.get("posted_at", ""), reverse=True)
+        return items[:limit]
+
+    def list_all_deal_texts(self, limit: int = 1000) -> list[str]:
+        """오탐 방지 안전장치용: 실제 정제된 deals 테이블의 제목/상품명 목록을 반환합니다."""
+        texts: list[str] = []
+        for raw in self._iter_items(self.deals_table.scan, ProjectionExpression="title, brand_product"):
+            combined = f"{raw.get('title') or ''} {raw.get('brand_product') or ''}".strip()
+            if combined:
+                texts.append(combined.lower())
+                if len(texts) >= limit:
+                    break
+        return texts
+
+    # ── crawl_sources (수집 소스 DB 관리) ────────────────────────────
+
+    def ensure_default_crawl_sources(self) -> int:
+        """초기 기본 수집 소스 2건을 seed합니다 (이미 수정된 소스는 덮어쓰지 않음)."""
+        created = 0
+        now_iso = now_kst_iso()
+        for src in DEFAULT_CRAWL_SOURCES:
+            if self._put_if_absent(self.crawl_sources_table, {**src, "updated_at": now_iso}, "source_id"):
+                created += 1
+        if created:
+            logger.info("Seeded %d default crawl_sources record(s).", created)
+        return created
+
+    def list_crawl_sources(self, enabled_only: bool = True) -> list[dict[str, Any]]:
+        sources = [
+            item
+            for item in self._iter_items(self.crawl_sources_table.scan)
+            if not enabled_only or item.get("enabled", False)
+        ]
+        sources.sort(key=lambda s: str(s.get("source_id", "")))
+        return sources
+
+
+def create_repository(
+    settings: Settings | None = None,
+    *,
+    init_db: bool = True,
+    seed_defaults: bool = False,
+) -> HotdealRepository:
+    """DynamoDB 연결·테이블 생성·초기 시드까지 일괄 처리하는 공용 부트스트랩 팩토리."""
+    cfg = settings or get_settings()
+    ddb = get_dynamodb_resource(cfg)
+    if init_db:
+        ensure_tables_exist(ddb, cfg)
+    repo = HotdealRepository(dynamodb=ddb, settings=cfg)
+    if seed_defaults:
+        repo.ensure_default_filter_rules()
+        repo.ensure_default_crawl_sources()
+    return repo
