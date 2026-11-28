@@ -12,6 +12,13 @@ venv/
 .venv/
 env/
 
+# Test / Lint caches
+.pytest_cache/
+.ruff_cache/
+
+# Local data archives & DB dumps
+data/
+
 # IDE
 .vscode/
 .idea/
@@ -21,3 +28,5 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+assets/
