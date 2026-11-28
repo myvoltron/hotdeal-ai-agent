@@ -1,0 +1,267 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Hotdeal AI Agent - AWS Serverless Backend (DynamoDB, S3, SQS, API Gateway, Lambda, EventBridge)
+
+Parameters:
+  TelegramChatId:
+    Type: String
+    Default: ""
+    Description: Telegram chat ID for personal briefings and bot allowlist
+  SsmParamPrefix:
+    Type: String
+    Default: "/hotdeal"
+    Description: SSM Parameter Store prefix for SecureString secrets (must start with /)
+
+Globals:
+  Function:
+    CodeUri: deploy/aws/src/
+    Runtime: python3.13
+    Architectures:
+      - arm64
+    Layers:
+      - !Ref HotdealDepsLayer
+    MemorySize: 256
+    Timeout: 30
+    Environment:
+      Variables:
+        DYNAMODB_ENDPOINT: ""
+        POSTS_TABLE: !Ref PostsTable
+        DEALS_TABLE: !Ref DealsTable
+        FILTER_RULES_TABLE: !Ref FilterRulesTable
+        CRAWL_SOURCES_TABLE: !Ref CrawlSourcesTable
+        SSM_PARAM_PREFIX: !Ref SsmParamPrefix
+        TELEGRAM_CHAT_ID: !Ref TelegramChatId
+
+Resources:
+  # ── DynamoDB (4 Tables, On-Demand) ─────────────────────────────────
+  PostsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: posts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: post_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: post_id
+          KeyType: HASH
+
+  DealsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: deals
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: deal_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: expires_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: deal_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusExpiresIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: expires_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  FilterRulesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: filter_rules
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: rule_type
+          AttributeType: S
+        - AttributeName: keyword
+          AttributeType: S
+      KeySchema:
+        - AttributeName: rule_type
+          KeyType: HASH
+        - AttributeName: keyword
+          KeyType: RANGE
+
+  CrawlSourcesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: crawl_sources
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: source_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: source_id
+          KeyType: HASH
+
+  # ── S3 Claim-Check Bucket (1-day auto expiration) ──────────────────
+  IngestPayloadBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireRawIngestPayloads
+            Prefix: ingest/
+            Status: Enabled
+            ExpirationInDays: 1
+
+  # ── SQS Queue + DLQ ────────────────────────────────────────────────
+  IngestDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  IngestQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 1800
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IngestDlq.Arn
+        maxReceiveCount: 3
+
+  # ── Shared SSM Secrets Policy & Python Dependencies Layer ──────────
+  SsmSecretsReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - ssm:GetParameters
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmParamPrefix}/*"
+
+  HotdealDepsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-deps"
+      Description: Runtime dependencies for Hotdeal AI Agent Lambda functions
+      ContentUri: deploy/aws/layer/
+      CompatibleRuntimes:
+        - python3.13
+      CompatibleArchitectures:
+        - arm64
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.13
+      BuildArchitecture: arm64
+
+  # ── HTTP API Gateway & Lambda Functions ────────────────────────────
+  HotdealHttpApi:
+    Type: AWS::Serverless::HttpApi
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: backend.handlers.lambdas.ingest_handler
+      Environment:
+        Variables:
+          INGEST_BUCKET_NAME: !Ref IngestPayloadBucket
+          INGEST_QUEUE_URL: !Ref IngestQueue
+      Policies:
+        - !Ref SsmSecretsReadPolicy
+        - DynamoDBReadPolicy:
+            TableName: !Ref CrawlSourcesTable
+        - S3WritePolicy:
+            BucketName: !Ref IngestPayloadBucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt IngestQueue.QueueName
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HotdealHttpApi
+            Path: /health
+            Method: GET
+        Sources:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HotdealHttpApi
+            Path: /sources
+            Method: GET
+        Ingest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HotdealHttpApi
+            Path: /ingest
+            Method: POST
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: backend.handlers.lambdas.worker_handler
+      MemorySize: 512
+      Timeout: 300
+      Policies:
+        - !Ref SsmSecretsReadPolicy
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PostsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DealsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FilterRulesTable
+        - S3ReadPolicy:
+            BucketName: !Ref IngestPayloadBucket
+      Events:
+        IngestQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IngestQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            ScalingConfig:
+              MaximumConcurrency: 2
+
+  BriefingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: backend.handlers.lambdas.briefing_handler
+      Timeout: 60
+      Policies:
+        - !Ref SsmSecretsReadPolicy
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DealsTable
+      Events:
+        ScheduledBriefing:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 9,12,17 * * ? *)
+            ScheduleExpressionTimezone: Asia/Seoul
+            FlexibleTimeWindow:
+              Mode: "OFF"
+
+  TelegramWebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: backend.handlers.lambdas.telegram_webhook_handler
+      Timeout: 60
+      Policies:
+        - !Ref SsmSecretsReadPolicy
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DealsTable
+      Events:
+        TelegramWebhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HotdealHttpApi
+            Path: /telegram/webhook
+            Method: POST
+
+Outputs:
+  IngestUrl:
+    Description: Local collector INGEST_API_URL
+    Value: !Sub "https://${HotdealHttpApi}.execute-api.${AWS::Region}.amazonaws.com/ingest"
+  TelegramWebhookUrl:
+    Description: Telegram setWebhook target URL
+    Value: !Sub "https://${HotdealHttpApi}.execute-api.${AWS::Region}.amazonaws.com/telegram/webhook"
