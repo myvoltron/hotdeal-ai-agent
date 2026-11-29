@@ -1,4 +1,4 @@
-"""수집기 베이스 클래스 (curl_cffi Chrome TLS 위장 · 이미지 리사이징 · 공통 HTML/URL/댓글 유틸)."""
+"""수집기 베이스 클래스 (curl_cffi Chrome TLS 위장 · 이미지 리사이징 · 공통 HTML/URL 유틸)."""
 
 from __future__ import annotations
 
@@ -21,12 +21,6 @@ logger = logging.getLogger(__name__)
 
 _URL_IN_TEXT_PATTERN = re.compile(r"https?://[^\s<>\"'()]+")
 
-# 모든 수집기에서 구매/쿠폰 액션 링크 후보에서 제외할 공통 SNS·동영상·위키 호스트
-COMMON_IGNORED_ACTION_HOSTS = (
-    r"youtube\.com|youtu\.be|instagram\.com|twitter\.com|x\.com|"
-    r"twitch\.tv|chzzk\.naver\.com|namu\.wiki"
-)
-
 
 def extract_action_urls(
     urls: Sequence[str],
@@ -35,7 +29,7 @@ def extract_action_urls(
     ignored_host_pattern: re.Pattern[str],
     limit: int = 5,
 ) -> list[str]:
-    """링크 목록과 텍스트 본문/댓글에서 SNS·자체 도메인을 제외한 외부 구매/쿠폰 URL을 추출합니다."""
+    """링크 목록과 텍스트 본문/댓글에서 자체 도메인을 제외한 외부 URL을 추출합니다."""
     candidates = list(urls)
     for text in texts:
         candidates.extend(_URL_IN_TEXT_PATTERN.findall(text or ""))
@@ -75,19 +69,6 @@ def extract_html_media(
             raw_links.append(href)
 
     return image_urls, raw_links
-
-
-def select_head_tail_comments(comments: Sequence[str], max_comments: int) -> list[str]:
-    """댓글이 많을 때 앞쪽(추가 정보/링크)과 뒤쪽(최신 품절/마감 제보)을 혼합 추출합니다."""
-    if max_comments <= 0:
-        return []
-    if len(comments) <= max_comments:
-        return list(comments)
-    head_n = min(5, max_comments // 3)
-    tail_n = max_comments - head_n
-    head = list(comments[:head_n]) if head_n > 0 else []
-    tail = list(comments[-tail_n:]) if tail_n > 0 else []
-    return head + tail
 
 
 def resize_image_to_base64(

@@ -1,4 +1,4 @@
-"""네이버 카페('정가거부') 공개 수집기 (최신 v1/v4 API + 반응지표 + 초기/최신 댓글 + 보일러플레이트 제거)."""
+"""네이버 카페('정가거부') 공개 수집기 (최신 v1/v4 API + 반응지표 + 상위 댓글 + 리사이즈 이미지)."""
 
 from __future__ import annotations
 
@@ -11,43 +11,26 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 from collector.base import (
-    COMMON_IGNORED_ACTION_HOSTS,
     BaseCollector,
     extract_action_urls,
     extract_html_media,
 )
 from shared.config import KST, now_kst_iso
-from shared.domain import merge_unique
 from shared.schemas import RawPost
 
 logger = logging.getLogger(__name__)
 
 _LIST_API_TMPL = "https://apis.naver.com/cafe-web/cafe-boardlist-api/v1/cafes/{club_id}/menus/{menu_id}/articles"
 _DETAIL_API_TMPL = "https://article.cafe.naver.com/gw/v4/cafes/{club_id}/articles/{article_id}"
-_COMMENTS_API_TMPL = "https://article.cafe.naver.com/gw/v4/cafes/{club_id}/articles/{article_id}/comments/pages/1"
 
 _IGNORED_IMG_PATTERN = re.compile(
     r"(storep-phinf\.pstatic\.net|sticker|emoticon|cafe_meta|ssl\.pstatic\.net/static/cafe|member-level-icons)",
     re.IGNORECASE,
 )
 _IGNORED_ACTION_HOST_PATTERN = re.compile(
-    rf"(cafe\.naver\.com|nid\.naver\.com|pstatic\.net|naver\.com/ca-fe|static\.naver|{COMMON_IGNORED_ACTION_HOSTS})",
+    r"(cafe\.naver\.com|nid\.naver\.com|pstatic\.net|naver\.com/ca-fe|static\.naver)",
     re.IGNORECASE,
 )
-
-# 정가거부 게시판 기본 안내 문구(보일러플레이트) 제거 패턴
-_BOILERPLATE_LINE_PATTERN = re.compile(
-    r"(질문글\s*작성\s*시\s*무통보|핫딜\s*게시판\s*작성자\s*필수\s*숙지|"
-    r"무통보\s*(?:카페\s*)?강퇴|게시판\s*규정\s*위반\s*시|수익\s*링크\s*금지|"
-    r"홍보\s*및\s*바이럴\s*글\s*작성\s*시|양식을\s*지켜\s*작성해\s*주세요)",
-    re.IGNORECASE,
-)
-
-
-def strip_cafe_boilerplate(text: str) -> str:
-    """게시판 기본 안내 문구 라인을 제거해 토큰과 노이즈를 줄입니다."""
-    cleaned_lines = [line for line in (text or "").splitlines() if not _BOILERPLATE_LINE_PATTERN.search(line)]
-    return "\n".join(cleaned_lines).strip()
 
 
 def _timestamp_ms_to_iso(ts_ms: int | float | None) -> str:
@@ -69,7 +52,7 @@ class NaverCafeCollector(BaseCollector):
         club_id: str = "30786704",
         menu_ids: Sequence[str] | str = ("21", "75", "9", "31", "33", "20"),
         per_page: int = 15,
-        max_comments: int = 15,
+        max_comments: int = 10,
         max_images: int = 3,
         source_id: str | None = None,
     ):
@@ -192,12 +175,14 @@ class NaverCafeCollector(BaseCollector):
             ignored_img_pattern=_IGNORED_IMG_PATTERN,
             lazy_src_attr="data-lazy-src",
         )
-        text = strip_cafe_boilerplate(soup.get_text(separator="\n", strip=True))
+        text = soup.get_text(separator="\n", strip=True)
         action_urls = extract_action_urls(raw_links, [text], ignored_host_pattern=_IGNORED_ACTION_HOST_PATTERN)
         return text, image_urls, action_urls
 
     @staticmethod
     def _extract_comments_from_payload(items: list[dict[str, Any]], max_items: int) -> list[str]:
+        if max_items <= 0:
+            return []
         comments: list[str] = []
         for item in items:
             if item.get("isDeleted"):
@@ -208,32 +193,6 @@ class NaverCafeCollector(BaseCollector):
                 if len(comments) >= max_items:
                     break
         return comments
-
-    def _fetch_comments_api(
-        self,
-        article_id: str,
-        referer: str,
-        order_by: str = "desc",
-        max_items: int = 10,
-    ) -> list[str]:
-        url = _COMMENTS_API_TMPL.format(club_id=self.club_id, article_id=article_id)
-        try:
-            resp = self.session.get(
-                url,
-                params={"requestFrom": "A", "orderBy": order_by},
-                headers={"Referer": referer},
-                timeout=10,
-            )
-            if resp.status_code != 200:
-                return []
-            items = resp.json().get("result", {}).get("comments", {}).get("items") or []
-            return self._extract_comments_from_payload(items, max_items=max_items)
-        except Exception as exc:
-            logger.debug("Naver Cafe comment fetch failed (#%s, order=%s): %s", article_id, order_by, exc)
-            return []
-
-    def _merge_early_and_latest_comments(self, early: list[str], latest: list[str]) -> list[str]:
-        return merge_unique(early, latest, limit=self.max_comments)
 
     def _fetch_detail_and_comments(
         self,
@@ -258,24 +217,10 @@ class NaverCafeCollector(BaseCollector):
         content, image_urls, action_urls = self._parse_article_html(content_html)
         comment_count = int(article.get("commentCount") or 0)
 
-        head_limit = min(5, self.max_comments)
-        tail_limit = max(0, self.max_comments - head_limit)
-        early_comments = self._extract_comments_from_payload(
+        comments = self._extract_comments_from_payload(
             result.get("comments", {}).get("items") or [],
-            max_items=head_limit,
+            max_items=self.max_comments,
         )
-
-        latest_comments: list[str] = []
-        if self.max_comments > 0 and comment_count > len(early_comments):
-            latest_comments = self._fetch_comments_api(
-                article_id,
-                referer=referer,
-                order_by="desc",
-                max_items=tail_limit or self.max_comments,
-            )
-            latest_comments.reverse()
-
-        comments = self._merge_early_and_latest_comments(early_comments, latest_comments)
         action_urls = extract_action_urls(action_urls, comments, ignored_host_pattern=_IGNORED_ACTION_HOST_PATTERN)
         return content, image_urls, action_urls, comments, comment_count
 

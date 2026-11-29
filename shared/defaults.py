@@ -24,7 +24,7 @@ DEFAULT_CRAWL_SOURCES: tuple[dict[str, Any], ...] = (
         "name": "디시 치킨 갤러리",
         "enabled": True,
         "pages": 2,
-        "max_comments": 15,
+        "max_comments": 10,
         "max_images": 3,
         "config": {
             "gallery_id": "chicken",
@@ -37,7 +37,7 @@ DEFAULT_CRAWL_SOURCES: tuple[dict[str, Any], ...] = (
         "name": "네이버 카페 정가거부",
         "enabled": True,
         "pages": 1,
-        "max_comments": 15,
+        "max_comments": 10,
         "max_images": 3,
         "config": {
             "club_id": "30786704",

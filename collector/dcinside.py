@@ -9,11 +9,9 @@ from datetime import datetime
 from bs4 import BeautifulSoup
 
 from collector.base import (
-    COMMON_IGNORED_ACTION_HOSTS,
     BaseCollector,
     extract_action_urls,
     extract_html_media,
-    select_head_tail_comments,
 )
 from shared.config import KST, now_kst, now_kst_iso
 from shared.schemas import RawPost
@@ -29,7 +27,7 @@ _IGNORED_IMG_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _IGNORED_ACTION_HOST_PATTERN = re.compile(
-    rf"(dcinside\.com|dcimg\d*\.dcinside|{COMMON_IGNORED_ACTION_HOSTS})",
+    r"(dcinside\.com|dcimg\d*\.dcinside)",
     re.IGNORECASE,
 )
 
@@ -67,7 +65,7 @@ class DCInsideCollector(BaseCollector):
         self,
         gallery_id: str = "chicken",
         gallery_type: str = "major",
-        max_comments: int = 15,
+        max_comments: int = 10,
         max_images: int = 3,
         source_id: str | None = None,
     ):
@@ -152,7 +150,7 @@ class DCInsideCollector(BaseCollector):
         return content, image_urls, action_urls, esno
 
     def _fetch_comments(self, post_no: str, esno: str | None, post_url: str) -> list[str]:
-        """디시인사이드 댓글 Ajax 엔드포인트에서 댓글을 수집합니다 (앞쪽 + 최신 뒤쪽 혼합)."""
+        """디시인사이드 댓글 Ajax 엔드포인트에서 상위 댓글을 최대 max_comments개 수집합니다."""
         if not esno or self.max_comments <= 0:
             return []
 
@@ -171,14 +169,16 @@ class DCInsideCollector(BaseCollector):
             resp = self.session.post(f"{_BASE_URL}/board/comment/", data=payload, headers=headers, timeout=10)
             if resp.status_code != 200:
                 return []
-            all_cleaned = []
+            comments: list[str] = []
             for c in resp.json().get("comments") or []:
                 if c.get("del_yn") == "Y":
                     continue
                 memo = BeautifulSoup(str(c.get("memo") or ""), "lxml").get_text(" ", strip=True)
                 if memo and memo != "댓글돌이":
-                    all_cleaned.append(memo)
-            return select_head_tail_comments(all_cleaned, self.max_comments)
+                    comments.append(memo)
+                    if len(comments) >= self.max_comments:
+                        break
+            return comments
         except Exception as exc:
             logger.debug("DCInside comment fetch failed (#%s): %s", post_no, exc)
             return []

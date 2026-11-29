@@ -79,7 +79,7 @@ def _build_collector(src: dict[str, Any]) -> BaseCollector:
     stype = src["source_type"]
     cfg = src.get("config") or {}
     common = {
-        "max_comments": int(src.get("max_comments", 15)),
+        "max_comments": int(src.get("max_comments", 10)),
         "max_images": int(src.get("max_images", 3)),
         "source_id": str(src["source_id"]),
     }

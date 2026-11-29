@@ -1,4 +1,4 @@
-"""디시인사이드 및 네이버 카페 수집기 파서/지표/링크(SNS 제외) 테스트 (오프라인)."""
+"""디시인사이드 및 네이버 카페 수집기 파서/지표/외부링크 테스트 (오프라인)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from collector.dcinside import DCInsideCollector
-from collector.naver_cafe import NaverCafeCollector, strip_cafe_boilerplate
+from collector.naver_cafe import NaverCafeCollector
 from collector.sync_deals import DEFAULT_INGEST_BATCH_SIZE, IngestApiClient, collect_sources
 from shared.config import get_settings
 from shared.schemas import RawPost
@@ -68,7 +68,7 @@ def test_dcinside_parse_list_metrics_and_detail_links():
       <div class="write_div">
         배민에서 선착순 쿠폰 받으세요
         <a href="https://baemin.go.link/promo123">쿠폰받기</a>
-        <a href="https://youtu.be/randommeme">유튜브 짤</a>
+        <a href="https://gall.dcinside.com/board/view/?id=chicken&no=1">내부링크</a>
         <img src="https://dcimg1.dcinside.co.kr/viewimage.php?id=realdeal" />
         <img src="https://nstatic.dcinside.com/dc/w/images/dccon_icon.png" />
       </div>
@@ -77,14 +77,15 @@ def test_dcinside_parse_list_metrics_and_detail_links():
     content, image_urls, action_urls, esno = collector.parse_detail_html(detail_html)
     assert "선착순 쿠폰" in content
     assert image_urls == ["https://dcimg1.dcinside.co.kr/viewimage.php?id=realdeal"]
-    # 유튜브 링크는 제외되고 실제 프로모션 링크만 남음
+    # 디시 자체 도메인 링크는 제외되고 외부 링크만 남음
     assert action_urls == ["https://baemin.go.link/promo123"]
     assert esno == "abc123token"
 
 
-def test_naver_cafe_v1_list_boilerplate_and_links():
+def test_naver_cafe_v1_list_detail_and_comments():
     public = NaverCafeCollector(club_id="30786704", menu_ids="21,75")
     assert public.menu_ids == ["21", "75"]
+    assert public.max_comments == 10
     assert public._is_member_only_response(403) is True
     assert public._is_member_only_response(200, {"errorCode": "NEED_LOGIN"}) is True
 
@@ -124,23 +125,20 @@ def test_naver_cafe_v1_list_boilerplate_and_links():
 
     html = """
     <div>
-      <p>질문글 작성시 무통보 카페 강퇴됩니다.</p>
       <p>메가커피 아메리카노 1,000원</p>
       <a href="https://www.lotteeatz.com/event/18501">이벤트 바로가기</a>
-      <a href="https://www.instagram.com/p/abc">인스타</a>
+      <a href="https://cafe.naver.com/f-e/cafes/30786704">카페 내부</a>
       <img src="https://cafeptthumb-phinf.pstatic.net/real_coupon.jpg" />
       <img src="https://storep-phinf.pstatic.net/sticker.png" />
     </div>
     """
     text, imgs, action_urls = public._parse_article_html(html)
-    assert "무통보" not in text
     assert "메가커피 아메리카노 1,000원" in text
     assert imgs == ["https://cafeptthumb-phinf.pstatic.net/real_coupon.jpg"]
     assert action_urls == ["https://www.lotteeatz.com/event/18501"]
 
-    assert strip_cafe_boilerplate("핫딜게시판 작성자 필수 숙지사항\n진짜 내용") == "진짜 내용"
-    merged = public._merge_early_and_latest_comments(["초기 링크"], ["최신 품절됨", "초기 링크"])
-    assert merged == ["초기 링크", "최신 품절됨"]
+    sample_comments = [{"content": f"댓글 {i}", "isDeleted": False} for i in range(1, 15)]
+    assert len(public._extract_comments_from_payload(sample_comments, max_items=10)) == 10
 
 
 def test_collect_sources_runs_in_parallel_and_isolates_errors():
