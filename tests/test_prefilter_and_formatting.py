@@ -7,7 +7,7 @@ from datetime import datetime
 
 from PIL import Image
 
-from backend.services.formatting import default_expires_at, format_briefing_message, format_freshness
+from backend.services.formatting import default_expires_at, format_briefing_messages, format_freshness
 from backend.services.prefilter import run_prefilter
 from collector.base import resize_image_to_base64
 from collector.dcinside import parse_dc_datetime
@@ -138,7 +138,7 @@ def test_format_freshness_today():
     assert fresh == "오늘 23:59 마감 · 2시간 전"
 
 
-def test_format_briefing_message_html_and_no_emoji():
+def test_format_briefing_messages_html_pagination_and_no_emoji():
     now = datetime(2026, 11, 27, 14, 0, 0, tzinfo=KST)
     deal = {
         "brand_product": "메가커피 아메리카노 50% 할인",
@@ -150,13 +150,24 @@ def test_format_briefing_message_html_and_no_emoji():
         "action_url": "https://kakaopay.example/mega",
         "post_url": "https://cafe.naver.com/ca-fe/cafes/1/articles/99",
     }
-    msg = format_briefing_message([deal], now=now)
+    single = format_briefing_messages([deal], now=now)
+    assert len(single) == 1
+    msg = single[0]
     assert "<b>11/27 14:00 · 총 1건</b>" in msg
     assert "1,000원" in msg
     assert "(선착순)" in msg
     assert '<a href="https://kakaopay.example/mega">바로가기</a>' in msg
     assert '<a href="https://cafe.naver.com/ca-fe/cafes/1/articles/99">원문</a>' in msg
     assert "🔔" not in msg and "⏱" not in msg and "🔗" not in msg
+
+    # 18건 -> 15건 + 3건으로 2개 메시지 분할, 누락 없음
+    many = [{**deal, "brand_product": f"딜 {i}"} for i in range(1, 19)]
+    pages = format_briefing_messages(many, now=now, page_size=15)
+    assert len(pages) == 2
+    assert "<b>11/27 14:00 · 총 18건 (1/2)</b>" in pages[0]
+    assert "15. " in pages[0] and "16. " not in pages[0]
+    assert "<b>11/27 14:00 · 총 18건 (2/2)</b>" in pages[1]
+    assert "16. " in pages[1] and "18. " in pages[1]
 
 
 def test_resize_image_to_base64_resizes_large_and_skips_tiny():

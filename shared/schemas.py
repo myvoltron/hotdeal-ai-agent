@@ -11,15 +11,6 @@ DealType = Literal["확정할인", "선착순", "타겟/계정별", "추첨/랜�
 FilterRuleType = Literal["BLOCK_TITLE", "BLOCK_AUTHOR"]
 FilterRuleStatus = Literal["ACTIVE", "PENDING", "REJECTED", "DISABLED"]
 FilterRuleSource = Literal["SEED", "MANUAL", "AI_SUGGESTED"]
-DealCategory = Literal[
-    "치킨/피자",
-    "카페/음료",
-    "배달쿠폰",
-    "편의점",
-    "가공식품",
-    "외식/프랜차이즈",
-    "기타",
-]
 
 
 class _DynamoModel(BaseModel):
@@ -43,8 +34,8 @@ class RawPost(BaseModel):
     source: str = Field(description="수집 소스 식별자 (예: dc_chicken, naver_cafe)")
     source_post_id: str = Field(description="소스 내 게시글 고유 ID")
     title: str = Field(description="게시글 제목")
-    content: str = Field(default="", description="게시글 본문 텍스트 (보일러플레이트 제거 후)")
-    comments: list[str] = Field(default_factory=list, description="초기+최신 댓글 목록 (링크/품절/바이럴 검증용)")
+    content: str = Field(default="", description="게시글 본문 텍스트")
+    comments: list[str] = Field(default_factory=list, description="상위 댓글 목록 (추가 정보/품절 검증용)")
     image_urls: list[str] = Field(default_factory=list, description="본문 이미지 URL 목록")
     action_urls: list[str] = Field(default_factory=list, description="본문/댓글에서 추출한 외부 구매·쿠폰 URL")
     images: list[EncodedImage] = Field(
@@ -105,10 +96,6 @@ class RefinedPostResult(BaseModel):
     brand_product: str | None = Field(
         default=None,
         description="핵심 브랜드 및 상품명 (예: '메가커피 아메리카노 50% 할인'). 본문·이미지에 없으면 null",
-    )
-    category: DealCategory = Field(
-        default="기타",
-        description="먹거리 카테고리 (치킨/피자, 카페/음료, 배달쿠폰, 편의점, 가공식품, 외식/프랜차이즈, 기타)",
     )
     deal_type: DealType = Field(
         default="확정할인",
@@ -234,7 +221,6 @@ class DealRecord(_DynamoModel):
 
     deal_id: str
     status: DealStatus
-    category: DealCategory = "기타"
     deal_type: DealType = "확정할인"
     brand_product: str | None = None
     platform: str | None = None
@@ -312,6 +298,6 @@ class CrawlSourceConfig(BaseModel):
     name: str
     enabled: bool = True
     pages: int = 1
-    max_comments: int = 15
+    max_comments: int = 10
     max_images: int = 3
     config: dict = Field(default_factory=dict)

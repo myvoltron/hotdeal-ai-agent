@@ -11,7 +11,7 @@
   * **2차 멀티모달 정제 (`gemini-2.5-flash-lite`, `thinking_budget=0`):** 1:1 대표 딜 추출, N:1 중복 병합, 기존 글 반응지표 0원 갱신
 * **영구 DB (`docker-compose.yml` — 4개 테이블)**: `posts`(원본·판정 이력), `deals`(순수 정제 핫딜 + `StatusExpiresIndex`), `crawl_sources`(수집 소스 설정), `filter_rules`(동적 제목/작성자 차단 규칙·반자동 학습)
 * **브리핑 & Q&A (`backend/bot_runner.py`)**:
-  * **브리핑:** 미브리핑 `ACTIVE` 딜 **5건 이상**(방해금지 23:00~08:59 제외) 도달 시 즉시 발송 + **매일 09:00 / 12:00 / 17:00** 정기 발송 (신규 0건 생략)
+  * **브리핑:** 미브리핑 `ACTIVE` 딜 **5건 이상** 도달 시 즉시 발송 + **매일 09:00 / 12:00 / 17:00** 정기 발송 (신규 0건 생략)
   * **Q&A:** Gemini Tool Calling(`get_active_deals`, `search_past_deals`) + `/brief`
 
 ## 로컬 실행 방법

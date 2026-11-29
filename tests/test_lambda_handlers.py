@@ -161,7 +161,6 @@ def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
                 is_deal=True,
                 status="ACTIVE",
                 brand_product="메가커피 아메리카노 1,000원",
-                category="카페/음료",
                 platform="토스페이",
                 effective_price_krw=1000,
                 expires_at="2099-12-31T23:59:59+09:00",
@@ -191,7 +190,6 @@ def test_briefing_and_telegram_webhook_lambdas(
         DealRecord(
             deal_id="naver_cafe#b1",
             status="ACTIVE",
-            category="카페/음료",
             brand_product="컴포즈 아메리카노 900원",
             effective_price_krw=900,
             posted_at=now_kst_iso(),

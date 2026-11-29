@@ -12,7 +12,6 @@ _SEARCHABLE_DEAL_FIELDS: tuple[str, ...] = (
     "title",
     "summary_ko",
     "platform",
-    "category",
 )
 
 

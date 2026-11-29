@@ -46,7 +46,6 @@ def test_semi_auto_learning_loop_safety_guards_and_approval_flow(repo: HotdealRe
             DealRecord(
                 deal_id=f"naver_cafe#real-{idx}",
                 status="ACTIVE",
-                category="카페/음료",
                 brand_product=name,
                 title=name,
                 posted_at=now_iso,

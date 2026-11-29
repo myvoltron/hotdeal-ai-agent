@@ -13,7 +13,7 @@ from google.genai import types
 from backend.api_server import create_app
 from backend.db import HotdealRepository
 from backend.db.client import get_dynamodb_resource
-from backend.services.briefing import is_quiet_hours, run_briefing, run_threshold_briefing
+from backend.services.briefing import run_briefing, run_threshold_briefing
 from backend.services.chat_agent import HotdealChatService
 from backend.services.refiner import DealRefinerService
 from shared.config import KST, Settings, now_kst_iso
@@ -39,7 +39,6 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, teleg
                 is_deal=True,
                 status="ACTIVE",
                 brand_product="배스킨라빈스 쿼터 50% 할인",
-                category="카페/음료",
                 deal_type="확정할인",
                 platform="토스페이",
                 effective_price_krw=9900,
@@ -52,7 +51,6 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, teleg
                 is_deal=True,
                 status="ACTIVE",
                 brand_product="배라 쿼터 9,900원",
-                category="카페/음료",
                 platform="토스페이",
                 effective_price_krw=9900,
                 conditions=["미참여 매장 많음 주의"],
@@ -68,7 +66,6 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, teleg
                 is_deal=True,
                 status="ACTIVE",
                 brand_product="배스킨라빈스 토스 만원할인",
-                category="카페/음료",
                 platform="토스페이",
                 effective_price_krw=9900,
                 conditions=["아무맛이나 선택 가능"],
@@ -163,7 +160,6 @@ def test_stage2_and_stage3_respect_chunk_size_cap(repo: HotdealRepository, teleg
                     is_deal=True,
                     status="ACTIVE",
                     brand_product=f"브랜드{i} 할인",
-                    category="카페/음료",
                     effective_price_krw=1000 * i,
                     expires_at="2099-12-31T23:59:59+09:00",
                     summary_ko=f"요약 {i}",
@@ -200,7 +196,6 @@ def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, telegram
                 is_deal=True,
                 status="ACTIVE",
                 brand_product="주말 외식 할인 모음 (BHC·7번가피자)",
-                category="치킨/피자",
                 platform="요기요",
                 expires_at="2099-12-31T23:59:59+09:00",
                 summary_ko="요기요 BHC 14,450원, 7번가피자 네이버페이 50% 적립",
@@ -240,7 +235,6 @@ def test_track2_briefing_sorts_by_popularity_and_expires_overdue(repo: HotdealRe
         DealRecord(
             deal_id="dc_chicken#old",
             status="ACTIVE",
-            category="치킨/피자",
             brand_product="교촌 어제 할인",
             posted_at="2020-01-01T10:00:00+09:00",
             expires_at="2020-01-01T22:00:00+09:00",
@@ -253,7 +247,6 @@ def test_track2_briefing_sorts_by_popularity_and_expires_overdue(repo: HotdealRe
         DealRecord(
             deal_id="naver_cafe#low",
             status="ACTIVE",
-            category="카페/음료",
             brand_product="일반 카페 할인",
             max_like_count=2,
             mention_count=1,
@@ -268,7 +261,6 @@ def test_track2_briefing_sorts_by_popularity_and_expires_overdue(repo: HotdealRe
         DealRecord(
             deal_id="naver_cafe#hot",
             status="ACTIVE",
-            category="카페/음료",
             brand_product="배라 쿼터 9,900원",
             effective_price_krw=9900,
             max_like_count=45,
@@ -296,6 +288,29 @@ def test_track2_briefing_sorts_by_popularity_and_expires_overdue(repo: HotdealRe
     assert res2 == {"expired": 0, "briefed_deals": 0, "sent": 0}
 
 
+def test_briefing_sends_all_deals_across_multiple_pages(repo: HotdealRepository, telegram: FakeTelegram):
+    for i in range(1, 19):
+        repo.save_deal(
+            DealRecord(
+                deal_id=f"naver_cafe#p{i}",
+                status="ACTIVE",
+                brand_product=f"페이지 딜 {i}",
+                posted_at="2026-11-28T10:00:00+09:00",
+                expires_at="2099-12-31T23:59:59+09:00",
+                post_url=f"https://example.com/p{i}",
+                created_at="2026-11-28T10:00:00+09:00",
+                updated_at="2026-11-28T10:00:00+09:00",
+            )
+        )
+
+    res = run_briefing(repo, telegram)
+    assert res == {"expired": 0, "briefed_deals": 18, "sent": 1}
+    assert len(telegram.sent) == 2
+    assert "총 18건 (1/2)" in telegram.sent[0][1]
+    assert "총 18건 (2/2)" in telegram.sent[1][1]
+    assert repo.get_active_deals(only_unbriefed=True) == []
+
+
 def test_track3_chat_commands_and_tool_calling(
     repo: HotdealRepository,
     telegram: FakeTelegram,
@@ -305,7 +320,6 @@ def test_track3_chat_commands_and_tool_calling(
         DealRecord(
             deal_id="naver_cafe#br1",
             status="ACTIVE",
-            category="카페/음료",
             brand_product="배스킨라빈스 쿼터 9,900원",
             platform="토스페이",
             effective_price_krw=9900,
@@ -336,27 +350,22 @@ def test_track3_chat_commands_and_tool_calling(
         decl = types.FunctionDeclaration.from_callable_with_api_option(callable=fn, api_option="GEMINI_API")
         tool_map[decl.name] = fn
     assert set(tool_map) == {"get_active_deals", "search_past_deals"}
-    assert "배스킨라빈스" in tool_map["get_active_deals"](category="치킨", keyword="배라")
-    assert "배스킨라빈스" in tool_map["search_past_deals"](keyword="배라")
+    assert "배스킨라빈스" in tool_map["get_active_deals"]()
+    assert "배스킨라빈스" in tool_map["search_past_deals"](keyword="배스킨라빈스")
 
 
-def test_threshold_briefing_and_quiet_hours(
+def test_threshold_briefing(
     repo: HotdealRepository,
     telegram: FakeTelegram,
     test_settings: Settings,
 ):
-    cfg = replace(test_settings, briefing_threshold=3, briefing_quiet_start_hour=23, briefing_quiet_end_hour=9)
+    cfg = replace(test_settings, briefing_threshold=3)
 
-    assert is_quiet_hours(datetime(2026, 11, 28, 1, 30, tzinfo=KST), cfg) is True
-    assert is_quiet_hours(datetime(2026, 11, 28, 23, 0, tzinfo=KST), cfg) is True
-    assert is_quiet_hours(datetime(2026, 11, 28, 14, 0, tzinfo=KST), cfg) is False
-
-    for i in range(1, 4):
+    for i in range(1, 3):
         repo.save_deal(
             DealRecord(
                 deal_id=f"naver_cafe#{i}",
                 status="ACTIVE",
-                category="카페/음료",
                 brand_product=f"커피 딜 {i}",
                 posted_at="2026-11-28T10:00:00+09:00",
                 expires_at="2099-12-31T23:59:59+09:00",
@@ -366,10 +375,23 @@ def test_threshold_briefing_and_quiet_hours(
             )
         )
 
-    assert run_threshold_briefing(repo, telegram, settings=cfg, now=datetime(2026, 11, 28, 1, 0, tzinfo=KST)) is None
+    assert run_threshold_briefing(repo, telegram, settings=cfg, now=datetime(2026, 11, 28, 14, 0, tzinfo=KST)) is None
     assert len(telegram.sent) == 0
 
-    res = run_threshold_briefing(repo, telegram, settings=cfg, now=datetime(2026, 11, 28, 14, 0, tzinfo=KST))
+    repo.save_deal(
+        DealRecord(
+            deal_id="naver_cafe#3",
+            status="ACTIVE",
+            brand_product="커피 딜 3",
+            posted_at="2026-11-28T10:00:00+09:00",
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/3",
+            created_at="2026-11-28T10:00:00+09:00",
+            updated_at="2026-11-28T10:00:00+09:00",
+        )
+    )
+
+    res = run_threshold_briefing(repo, telegram, settings=cfg, now=datetime(2026, 11, 28, 1, 0, tzinfo=KST))
     assert res == {"expired": 0, "briefed_deals": 3, "sent": 1}
     assert len(telegram.sent) == 1
 

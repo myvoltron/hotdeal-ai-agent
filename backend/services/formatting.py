@@ -108,26 +108,31 @@ def _format_deal_meta_line(deal: Mapping[str, Any], now: datetime | None = None)
     return " · ".join(parts)
 
 
-def format_briefing_message(
+def format_briefing_messages(
     deals: list[dict[str, Any]],
     now: datetime | None = None,
-    max_items: int = 15,
-) -> str:
-    """Track 2 브리핑 메시지 (HTML, 이모지 없음, 첫 줄 일시/건수 + 개별 딜 2줄씩)."""
+    page_size: int = 15,
+) -> list[str]:
+    """Track 2 브리핑 메시지 목록 (HTML, 이모지 없음, page_size 단위로 분할해 전건 발송)."""
+    if not deals:
+        return []
     current = now or now_kst()
     total = len(deals)
-    shown = deals[:max_items]
+    size = max(1, page_size)
+    total_pages = (total + size - 1) // size
 
-    lines = [f"<b>{current.strftime('%m/%d %H:%M')} · 총 {total}건</b>", ""]
-    for idx, deal in enumerate(shown, start=1):
-        lines.append(f"{idx}. {_format_deal_headline(deal)}")
-        lines.append(f"   {_format_deal_meta_line(deal, now=current)}")
+    messages: list[str] = []
+    for page_idx in range(total_pages):
+        start = page_idx * size
+        chunk = deals[start : start + size]
+        page_suffix = f" ({page_idx + 1}/{total_pages})" if total_pages > 1 else ""
+        lines = [f"<b>{current.strftime('%m/%d %H:%M')} · 총 {total}건{page_suffix}</b>", ""]
+        for idx, deal in enumerate(chunk, start=start + 1):
+            lines.append(f"{idx}. {_format_deal_headline(deal)}")
+            lines.append(f"   {_format_deal_meta_line(deal, now=current)}")
+        messages.append("\n".join(lines))
 
-    if total > max_items:
-        lines.append("")
-        lines.append(f"외 {total - max_items}건")
-
-    return "\n".join(lines)
+    return messages
 
 
 def format_deal_for_dedup(label: str, deal: Mapping[str, Any], *, include_meta: bool = False) -> str:
@@ -159,7 +164,7 @@ def format_deals_for_tool(deals: list[dict[str, Any]], *, include_status: bool =
         conditions = ", ".join(d.get("conditions") or [])
         action_part = f" | 바로가기URL: {d['action_url']}" if d.get("action_url") else ""
         lines.append(
-            f"- {status_tag}{platform}{name} ({deal_type}) | 카테고리: {d.get('category', '기타')} | "
+            f"- {status_tag}{platform}{name} ({deal_type}) | "
             f"체감가: {price} | 조건: {conditions or '없음'} | "
             f"요약: {d.get('summary_ko', '')} | {freshness}{action_part} | 원문URL: {d.get('post_url', '')}"
         )

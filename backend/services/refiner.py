@@ -343,11 +343,10 @@ class DealRefinerService:
                 for sp_id in cand.source_post_ids:
                     post_to_deal_id[sp_id] = cand.deal_id
                 logger.info(
-                    "Created deal %s | status=%s | mentions=%d | category=%s | price=%s",
+                    "Created deal %s | status=%s | mentions=%d | price=%s",
                     cand.deal_id,
                     cand.status,
                     cand.mention_count,
-                    cand.category,
                     cand.effective_price_krw,
                 )
 

@@ -77,11 +77,9 @@ class Settings:
     telegram_bot_token: str
     telegram_chat_id: int | None
 
-    # Briefing (임계치 + 09/12/17시 정기 슬롯 + 방해금지 시간)
+    # Briefing (임계치 + 09/12/17시 정기 슬롯)
     briefing_cron: str
     briefing_threshold: int
-    briefing_quiet_start_hour: int
-    briefing_quiet_end_hour: int
 
 
 @lru_cache(maxsize=1)
@@ -113,6 +111,4 @@ def get_settings() -> Settings:
         telegram_chat_id=_parse_optional_int(chat_id_raw),
         briefing_cron=_env_str("BRIEFING_CRON", "0 9,12,17 * * *"),
         briefing_threshold=_env_int("BRIEFING_THRESHOLD", 5),
-        briefing_quiet_start_hour=_env_int("BRIEFING_QUIET_START_HOUR", 23),
-        briefing_quiet_end_hour=_env_int("BRIEFING_QUIET_END_HOUR", 9),
     )

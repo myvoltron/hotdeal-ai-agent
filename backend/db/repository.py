@@ -156,7 +156,6 @@ class HotdealRepository:
     def get_active_deals(
         self,
         now_iso: str | None = None,
-        category: str | None = None,
         keyword: str | None = None,
         only_unbriefed: bool = False,
         sort_by: str = "expires",
@@ -172,8 +171,6 @@ class HotdealRepository:
             ScanIndexForward=True,
         ):
             if only_unbriefed and item.get("briefed", False):
-                continue
-            if category and item.get("category") != category:
                 continue
             if keyword and not matches_keyword(item, keyword):
                 continue

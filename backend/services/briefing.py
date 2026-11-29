@@ -1,4 +1,4 @@
-"""Track 2: 임계치(기본 5건, 방해금지 제외) + 정기 슬롯(09/12/17시) 하이브리드 브리핑 서비스."""
+"""Track 2: 임계치(기본 5건) + 정기 슬롯(09/12/17시) 하이브리드 브리핑 서비스."""
 
 from __future__ import annotations
 
@@ -7,23 +7,13 @@ from datetime import datetime
 from typing import Any
 
 from backend.db.repository import HotdealRepository
-from backend.services.formatting import format_briefing_message
+from backend.services.formatting import format_briefing_messages
 from backend.services.telegram_client import TelegramClient
-from shared.config import Settings, get_settings, now_kst
+from shared.config import Settings, now_kst
 
 logger = logging.getLogger(__name__)
 
-
-def is_quiet_hours(dt: datetime, settings: Settings | None = None) -> bool:
-    """방해금지 시간대(기본 23:00 ~ 08:59 KST) 여부를 반환합니다."""
-    cfg = settings or get_settings()
-    start = cfg.briefing_quiet_start_hour
-    end = cfg.briefing_quiet_end_hour
-    if start == end:
-        return False
-    if start > end:
-        return dt.hour >= start or dt.hour < end
-    return start <= dt.hour < end
+BRIEFING_PAGE_SIZE = 15
 
 
 def _deliver_briefing(
@@ -38,14 +28,18 @@ def _deliver_briefing(
         logger.warning("TELEGRAM_CHAT_ID not configured; skipping briefing send.")
         return {"expired": expired_count, "briefed_deals": 0, "sent": 0}
 
-    message = format_briefing_message(deals, now=current)
-    sent = 1 if telegram.send_message(target_chat_id, message) else 0
+    messages = format_briefing_messages(deals, now=current, page_size=BRIEFING_PAGE_SIZE)
+    sent_ids: list[str] = []
+    for page_idx, message in enumerate(messages):
+        if telegram.send_message(target_chat_id, message):
+            chunk = deals[page_idx * BRIEFING_PAGE_SIZE : (page_idx + 1) * BRIEFING_PAGE_SIZE]
+            sent_ids.extend(d["deal_id"] for d in chunk)
 
-    if sent:
-        repo.mark_deals_briefed([d["deal_id"] for d in deals])
-        logger.info("Briefing sent (%d deals) to chat_id=%s", len(deals), target_chat_id)
+    if sent_ids:
+        repo.mark_deals_briefed(sent_ids)
+        logger.info("Briefing sent (%d/%d deals) to chat_id=%s", len(sent_ids), len(deals), target_chat_id)
 
-    return {"expired": expired_count, "briefed_deals": len(deals), "sent": sent}
+    return {"expired": expired_count, "briefed_deals": len(sent_ids), "sent": 1 if sent_ids else 0}
 
 
 def run_briefing(
@@ -79,14 +73,11 @@ def run_threshold_briefing(
     settings: Settings | None = None,
     now: datetime | None = None,
 ) -> dict[str, int] | None:
-    """방해금지 시간 외에 미브리핑 ACTIVE 딜이 임계치(기본 5건) 이상 모이면 즉시 브리핑을 발송합니다."""
+    """미브리핑 ACTIVE 딜이 임계치(기본 5건) 이상 모이면 즉시 브리핑을 발송합니다."""
     cfg = settings or repo.settings
     current = now or now_kst()
 
     if cfg.briefing_threshold <= 0:
-        return None
-    if is_quiet_hours(current, cfg):
-        logger.debug("Quiet hours (%02d:00); deferring threshold briefing.", current.hour)
         return None
 
     now_iso = current.isoformat(timespec="seconds")
