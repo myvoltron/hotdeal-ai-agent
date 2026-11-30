@@ -11,6 +11,14 @@ Parameters:
     Type: String
     Default: "/hotdeal"
     Description: SSM Parameter Store prefix for SecureString secrets (must start with /)
+  CollectorSchedule:
+    Type: String
+    Default: "rate(30 minutes)"
+    Description: EventBridge schedule expression for periodic crawl execution
+  CollectorSourceFilter:
+    Type: String
+    Default: "all"
+    Description: Crawl source filter for AWS CollectorFunction (all | dc | naver | none)
 
 Globals:
   Function:
@@ -155,6 +163,21 @@ Resources:
       BuildMethod: python3.13
       BuildArchitecture: arm64
 
+  HotdealCollectorLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-collector-deps"
+      Description: Collector-only dependencies (curl-cffi, bs4, lxml, pillow)
+      ContentUri: deploy/aws/collector-layer/
+      CompatibleRuntimes:
+        - python3.13
+      CompatibleArchitectures:
+        - arm64
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.13
+      BuildArchitecture: arm64
+
   # ── HTTP API Gateway & Lambda Functions ────────────────────────────
   HotdealHttpApi:
     Type: AWS::Serverless::HttpApi
@@ -279,6 +302,39 @@ Resources:
             Path: /telegram/webhook
             Method: POST
 
+  CollectorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: backend.handlers.collector.collector_handler
+      Layers:
+        - !Ref HotdealCollectorLayer
+      MemorySize: 512
+      Timeout: 300
+      Environment:
+        Variables:
+          SSM_PARAM_PREFIX: ""
+          INGEST_BUCKET_NAME: !Ref IngestPayloadBucket
+          INGEST_QUEUE_URL: !Ref IngestQueue
+          COLLECTOR_SOURCE_FILTER: !Ref CollectorSourceFilter
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CrawlSourcesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PostsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DealsTable
+        - S3WritePolicy:
+            BucketName: !Ref IngestPayloadBucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt IngestQueue.QueueName
+      Events:
+        ScheduledCollect:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: !Ref CollectorSchedule
+            FlexibleTimeWindow:
+              Mode: "OFF"
+
 Outputs:
   IngestUrl:
     Description: Local collector INGEST_API_URL
@@ -286,3 +342,6 @@ Outputs:
   TelegramWebhookUrl:
     Description: Telegram setWebhook target URL
     Value: !Sub "https://${HotdealHttpApi}.execute-api.${AWS::Region}.amazonaws.com/telegram/webhook"
+  CollectorFunctionName:
+    Description: AWS Lambda collector function name for manual invocation
+    Value: !Ref CollectorFunction

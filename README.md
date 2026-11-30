@@ -5,9 +5,10 @@
 
 ## 아키텍처 요약
 
-* **로컬 Edge 수집기 (`collector/`)**: AWS `GET /sources`에서 활성 수집 소스를 읽어 최신글·반응지표·초기/최신 댓글·리사이즈 이미지를 병렬 수집해 `POST /ingest`로 전송
+* **수집기 (`collector/` + `CollectorFunction`):** EventBridge(기본 30분 주기)로 AWS Lambda에서 디시인사이드·네이버 카페를 병렬 수집하거나, 로컬 CLI(`collector.sync_deals`)로 `GET /sources` → `POST /posts/status` → `POST /ingest` 하이브리드 실행 지원
 * **AWS 서버리스 백엔드 (`template.yaml`, `backend/handlers/`)**:
-  * **Ingest Lambda (`GET /health`, `GET /sources`, `POST /ingest`):** `X-API-Key` 검증 후 배치 JSON을 S3(1일 만료)에 저장하고 SQS에 키 전달
+  * **Collector Lambda (EventBridge Scheduler, 30분 주기):** 전용 Layer(`curl-cffi`, `lxml`, `pillow`, `bs4`)로 활성 소스를 병렬 수집해 S3+SQS에 직접 적재하고 반응지표·체크포인트 갱신 (`CollectorSourceFilter`로 특정 소스만 실행 가능)
+  * **Ingest Lambda (`GET /health`, `GET /sources`, `POST /posts/status`, `POST /posts/metrics`, `POST /sources/checkpoint`, `POST /ingest`):** `X-API-Key` 검증 후 배치 JSON을 S3(1일 만료)에 저장하고 SQS에 키 전달
   * **Worker Lambda (SQS 트리거):**
     * **순수 블랙리스트 1차 필터 (0원):** ① 종료 말머리 → ② `filter_rules` 차단 규칙(`BLOCK_AUTHOR`·`BLOCK_TITLE`) → ③ 초단문 뻘글
     * **2차 멀티모달 정제 (`gemini-2.5-flash-lite`, `v1beta`, `thinking_budget=0`):** 1:1 대표 딜 추출, 배치/DB 중복 병합, 기존 글 반응지표 0원 갱신
@@ -26,10 +27,15 @@ uv sync
 ```
 
 ### 2. AWS SAM 빌드 및 배포
-`make sam-build`는 `uv.lock`에서 Lambda Layer용 고정 `requirements.txt`를 자동 추출한 뒤 `backend/`·`shared/`만 스테이징해 ARM64 컨테이너로 빌드합니다.
+`make sam-build`는 `uv.lock`에서 백엔드 Layer(`deploy/aws/layer/`)와 수집기 전용 Layer(`deploy/aws/collector-layer/`)용 `requirements.txt`를 자동 추출한 뒤 `backend/`·`collector/`·`shared/`를 스테이징해 ARM64 컨테이너로 빌드합니다.
 ```bash
 make sam-build
 sam deploy --guided   # 최초 배포 (이후에는 sam deploy)
+
+# Collector Lambda 수동 1회 테스트 (디시/네이버 AWS IP 통과 여부 확인)
+aws lambda invoke --function-name <Outputs의 CollectorFunctionName> \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"limit": 3, "dry_run": true}' /dev/stdout
 ```
 
 ### 3. 초기 시드 및 텔레그램 Webhook 등록 (최초 1회)
