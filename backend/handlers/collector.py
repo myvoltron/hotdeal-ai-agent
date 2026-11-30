@@ -42,7 +42,7 @@ def collector_handler(
     payload_ev = event if isinstance(event, dict) else {}
     target_filter = (
         source_filter
-        or str(payload_ev.get("source") or "").strip()
+        or str(payload_ev.get("source_filter") or "").strip()
         or os.getenv("COLLECTOR_SOURCE_FILTER", "all").strip()
         or "all"
     )

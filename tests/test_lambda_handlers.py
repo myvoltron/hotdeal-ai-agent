@@ -402,14 +402,14 @@ def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkp
     )
 
     # 1) dry_run=True -> S3/SQS/DB 쓰기 없이 수집 건수만 반환
-    r_dry = collector_handler({"source": "dc", "dry_run": True}, **common)
+    r_dry = collector_handler({"source_filter": "dc", "dry_run": True}, **common)
     assert r_dry["collected"] == 22
     assert r_dry["enqueued_batches"] == 0
     assert r_dry["checkpoints_advanced"] == []
     assert len(sqs.messages) == 0
 
     # 2) 실제 실행 -> 22건을 20 + 2 2배치로 S3+SQS 적재, 기존 글 지표 갱신, 체크포인트 전진
-    r_run = collector_handler({"source": "dc"}, **common)
+    r_run = collector_handler({"source_filter": "dc"}, **common)
     assert r_run["sources"] == ["dc_chicken"]
     assert r_run["collected"] == 22
     assert r_run["enqueued_batches"] == 2
@@ -420,6 +420,17 @@ def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkp
     dc_src = next(s for s in repo.list_crawl_sources() if s["source_id"] == "dc_chicken")
     assert dc_src.get("synced_through_at") is not None
 
-    # 3) source="none" -> 비활성화(아무 소스도 실행 안 함)
-    r_none = collector_handler({"source": "none"}, **common)
+    # 3) source_filter="none" -> 비활성화(아무 소스도 실행 안 함)
+    r_none = collector_handler({"source_filter": "none"}, **common)
     assert r_none["sources"] == [] and r_none["collected"] == 0
+
+    # 4) EventBridge Scheduler 이벤트(source="aws.scheduler") -> 무시하고 기본 필터(all) 적용
+    eb_event = {
+        "version": "0",
+        "detail-type": "Scheduled Event",
+        "source": "aws.scheduler",
+        "detail": {},
+    }
+    r_eb = collector_handler(eb_event, **common)
+    assert set(r_eb["sources"]) == {"dc_chicken", "naver_cafe"}
+    assert r_eb["collected"] == 45  # dc_chicken 22건 + naver_cafe 23건 (Worker 미실행 상태)
