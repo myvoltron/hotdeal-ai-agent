@@ -9,12 +9,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from collector.base import (
-    BaseCollector,
-    extract_action_urls,
-    extract_html_media,
-    parse_iso_kst,
-)
+from collector.base import BaseCollector, extract_action_urls, extract_html_media
 from shared.config import KST, now_kst, now_kst_iso
 from shared.schemas import RawPost
 
@@ -60,6 +55,19 @@ def _parse_int(text: str | None) -> int:
     return int(cleaned) if cleaned else 0
 
 
+def _extract_author(row: Any) -> tuple[str, str]:
+    """디시 목록 행에서 (표시 닉네임, 고유 식별자 uid 또는 닉네임-IP)를 추출합니다."""
+    writer_td = row.select_one("td.gall_writer")
+    nick_el = row.select_one("td.gall_writer .nickname") or writer_td
+    data_nick = str(writer_td.get("data-nick") or "").strip() if writer_td else ""
+    author = data_nick or (nick_el.get_text(strip=True) if nick_el else "")
+
+    uid = str(writer_td.get("data-uid") or "").strip() if writer_td else ""
+    ip = str(writer_td.get("data-ip") or "").strip() if writer_td else ""
+    author_id = uid or (f"{author}-{ip}" if ip else "")
+    return author, author_id
+
+
 class DCInsideCollector(BaseCollector):
     """디시인사이드 갤러리 최신글·반응지표·본문·댓글·이미지 수집기."""
 
@@ -98,28 +106,13 @@ class DCInsideCollector(BaseCollector):
             if not title:
                 continue
 
+            author, author_id = _extract_author(row)
             reply_el = row.select_one("td.gall_tit .reply_numbox .reply_num")
-            writer_td = row.select_one("td.gall_writer")
-            nick_el = row.select_one("td.gall_writer .nickname") or writer_td
             date_el = row.select_one("td.gall_date")
             count_el = row.select_one("td.gall_count")
             rec_el = row.select_one("td.gall_recommend")
-
-            author = (
-                str(writer_td.get("data-nick") or "").strip()
-                if writer_td and writer_td.get("data-nick")
-                else (nick_el.get_text(strip=True) if nick_el else "")
-            )
-            uid = str(writer_td.get("data-uid") or "").strip() if writer_td else ""
-            ip = str(writer_td.get("data-ip") or "").strip() if writer_td else ""
-            if uid:
-                author_id = uid
-            elif ip:
-                author_id = f"{author}-{ip}"
-            else:
-                author_id = ""
-
             raw_date = (date_el.get("title") or date_el.get_text(strip=True)) if date_el else ""
+
             items.append(
                 {
                     "post_no": num_text,
@@ -187,6 +180,15 @@ class DCInsideCollector(BaseCollector):
             logger.debug("DCInside comment fetch failed (#%s): %s", post_no, exc)
             return []
 
+    def _fetch_list_page(self, page: int) -> list[dict[str, Any]]:
+        resp = self.session.get(
+            self._board_url("lists", f"page={page}"),
+            headers={"Referer": f"{_BASE_URL}/"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return self.parse_list_html(resp.text)
+
     def scan_list(
         self,
         *,
@@ -200,45 +202,14 @@ class DCInsideCollector(BaseCollector):
             max_pages,
             stop_before.isoformat(timespec="seconds") if stop_before else "none",
         )
-        seen_nos: set[str] = set()
-        list_items: list[dict[str, Any]] = []
-        reached_boundary = stop_before is None
-
-        for page in range(1, max_pages + 1):
-            try:
-                resp = self.session.get(
-                    self._board_url("lists", f"page={page}"),
-                    headers={"Referer": f"{_BASE_URL}/"},
-                    timeout=15,
-                )
-                resp.raise_for_status()
-            except Exception as exc:
-                logger.error("Failed to fetch DCInside list page %d: %s", page, exc)
-                reached_boundary = False
-                break
-
-            parsed = self.parse_list_html(resp.text)
-            if not parsed:
-                reached_boundary = True
-                break
-
-            page_has_recent = False
-            for item in parsed:
-                item_dt = parse_iso_kst(item.get("posted_at"))
-                if stop_before is not None and item_dt is not None and item_dt < stop_before:
-                    continue
-                page_has_recent = True
-                if item["post_no"] not in seen_nos:
-                    seen_nos.add(item["post_no"])
-                    list_items.append(item)
-
-            if stop_before is not None and not page_has_recent:
-                reached_boundary = True
-                break
-
-            if page < max_pages:
-                self.delay(0.8, 1.8)
-
+        list_items, reached_boundary = self._scan_pages(
+            self._fetch_list_page,
+            id_key="post_no",
+            stop_before=stop_before,
+            max_pages=max_pages,
+            delay_range=(0.8, 1.8),
+            error_context=f"DCInside [{self.gallery_id}] list",
+        )
         logger.info(
             "Scanned %d list item(s) from DCInside [%s] (reached_boundary=%s)",
             len(list_items),
@@ -249,9 +220,7 @@ class DCInsideCollector(BaseCollector):
 
     def fetch_post_detail(self, item: dict[str, Any]) -> RawPost | None:
         post_no, post_url = str(item["post_no"]), str(item["post_url"])
-        list_referer = self._board_url("lists", "page=1")
-
-        resp = self.session.get(post_url, headers={"Referer": list_referer}, timeout=15)
+        resp = self.session.get(post_url, headers={"Referer": self._board_url("lists", "page=1")}, timeout=15)
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -263,21 +232,11 @@ class DCInsideCollector(BaseCollector):
             comments,
             ignored_host_pattern=_IGNORED_ACTION_HOST_PATTERN,
         )
-        encoded_images = self.download_and_encode_images(image_urls, referer=post_url, max_images=self.max_images)
-        return RawPost(
-            source=self.source_name,
-            source_post_id=post_no,
-            title=item["title"],
+        return self._build_raw_post(
+            item,
             content=content,
             comments=comments,
             image_urls=image_urls,
             action_urls=action_urls,
-            images=encoded_images,
-            post_url=post_url,
-            posted_at=item["posted_at"],
-            author=item["author"],
-            author_id=item.get("author_id", ""),
-            like_count=item["like_count"],
-            view_count=item["view_count"],
-            comment_count=item["comment_count"],
+            max_images=self.max_images,
         )

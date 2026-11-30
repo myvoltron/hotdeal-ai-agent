@@ -1,4 +1,4 @@
-"""수집기 베이스 클래스 (curl_cffi Chrome TLS 위장 · 이미지 리사이징 · 공통 HTML/URL 유틸)."""
+"""수집기 베이스 클래스 (curl_cffi Chrome TLS 위장 · 이미지 리사이징 · 공통 HTML/URL/페이지 스캔 유틸)."""
 
 from __future__ import annotations
 
@@ -9,30 +9,27 @@ import random
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
 from curl_cffi import requests as cffi_requests
 from PIL import Image
 
-from shared.config import KST
+from shared.config import parse_iso_kst
 from shared.schemas import EncodedImage, RawPost
 
 logger = logging.getLogger(__name__)
 
 _URL_IN_TEXT_PATTERN = re.compile(r"https?://[^\s<>\"'()]+")
 
-
-def parse_iso_kst(iso_str: str | None) -> datetime | None:
-    """ISO-8601 문자열을 KST aware datetime으로 변환합니다."""
-    if not iso_str:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
-        return dt.replace(tzinfo=KST) if dt.tzinfo is None else dt.astimezone(KST)
-    except ValueError:
-        return None
+__all__ = [
+    "BaseCollector",
+    "extract_action_urls",
+    "extract_html_media",
+    "parse_iso_kst",
+    "resize_image_to_base64",
+]
 
 
 def extract_action_urls(
@@ -157,6 +154,88 @@ class BaseCollector(ABC):
             except Exception as exc:
                 logger.debug("Failed to download image %s: %s", url, exc)
         return encoded_images
+
+    def _scan_pages(
+        self,
+        fetch_page: Callable[[int], list[dict[str, Any]]],
+        *,
+        id_key: str,
+        stop_before: datetime | None,
+        max_pages: int,
+        delay_range: tuple[float, float],
+        seen_ids: set[str] | None = None,
+        error_context: str = "",
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """목록 페이지를 순회하며 stop_before 경계 판별·중복 제거·오류 격리를 공통 처리합니다."""
+        seen = seen_ids if seen_ids is not None else set()
+        collected: list[dict[str, Any]] = []
+        reached_boundary = stop_before is None
+        context_label = error_context or self.source_name
+
+        for page in range(1, max_pages + 1):
+            try:
+                page_items = fetch_page(page)
+            except Exception as exc:
+                logger.error("Failed to fetch %s page %d: %s", context_label, page, exc)
+                reached_boundary = False
+                break
+
+            if not page_items:
+                reached_boundary = True
+                break
+
+            page_has_recent = False
+            for item in page_items:
+                item_dt = parse_iso_kst(item.get("posted_at"))
+                if stop_before is not None and item_dt is not None and item_dt < stop_before:
+                    continue
+                page_has_recent = True
+                item_id = str(item[id_key])
+                if item_id not in seen:
+                    seen.add(item_id)
+                    collected.append(item)
+
+            if stop_before is not None and not page_has_recent:
+                reached_boundary = True
+                break
+
+            if page < max_pages:
+                self.delay(*delay_range)
+
+        return collected, reached_boundary
+
+    def _build_raw_post(
+        self,
+        item: Mapping[str, Any],
+        *,
+        content: str,
+        comments: list[str],
+        image_urls: list[str],
+        action_urls: list[str],
+        max_images: int,
+        comment_count: int | None = None,
+    ) -> RawPost:
+        """목록 메타와 상세 파싱 결과·이미지를 결합해 공통 RawPost를 조립합니다."""
+        post_url = str(item["post_url"])
+        source_post_id = str(item.get("source_post_id") or item.get("post_no") or item.get("article_id") or "")
+        encoded_images = self.download_and_encode_images(image_urls, referer=post_url, max_images=max_images)
+        return RawPost(
+            source=self.source_name,
+            source_post_id=source_post_id,
+            title=str(item["title"]),
+            content=content,
+            comments=comments,
+            image_urls=image_urls,
+            action_urls=action_urls,
+            images=encoded_images,
+            post_url=post_url,
+            posted_at=str(item["posted_at"]),
+            author=str(item.get("author") or ""),
+            author_id=str(item.get("author_id") or ""),
+            like_count=int(item.get("like_count") or 0),
+            view_count=int(item.get("view_count") or 0),
+            comment_count=int(item.get("comment_count") or 0) if comment_count is None else int(comment_count),
+        )
 
     @abstractmethod
     def scan_list(

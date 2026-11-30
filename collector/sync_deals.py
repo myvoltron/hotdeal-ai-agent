@@ -19,11 +19,12 @@ from typing import Any
 
 import httpx
 
-from collector.base import BaseCollector, parse_iso_kst
+from collector.base import BaseCollector
 from collector.dcinside import DCInsideCollector
 from collector.naver_cafe import NaverCafeCollector
-from shared.config import Settings, configure_logging, get_settings, now_kst
+from shared.config import Settings, configure_logging, get_settings, now_kst, parse_iso_kst
 from shared.defaults import DEFAULT_CRAWL_SOURCES
+from shared.domain import chunked
 from shared.schemas import (
     IngestBatchRequest,
     PostMetricsBatchRequest,
@@ -39,6 +40,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_INGEST_BATCH_SIZE = 20
 CHECKPOINT_OVERLAP_MINUTES = 5
 INITIAL_LOOKBACK_HOURS = 24
+_SOURCE_FILTER_ALIASES: dict[str, str] = {"dc": "dcinside", "naver": "naver_cafe"}
+
+StatusLookupFn = Callable[[Sequence[str]], dict[str, dict[str, Any]]]
+CollectorFactory = Callable[[dict[str, Any]], BaseCollector]
 
 
 @dataclass
@@ -49,6 +54,17 @@ class SourceSyncResult:
     posts: list[RawPost] = field(default_factory=list)
     metric_updates: list[PostMetricUpdate] = field(default_factory=list)
     next_checkpoint: str | None = None
+
+
+@dataclass(frozen=True)
+class _SyncOptions:
+    now: datetime
+    status_lookup: StatusLookupFn | None = None
+    max_pages_override: int | None = None
+    max_details_override: int | None = None
+    refresh_hours_override: int | None = None
+    lookback_hours_override: int | None = None
+    collector_factory: CollectorFactory | None = None
 
 
 class IngestApiClient:
@@ -65,6 +81,14 @@ class IngestApiClient:
     def __exit__(self, *args: Any) -> None:
         self._client.close()
 
+    def _post_json(self, url: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"json": payload}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        resp = self._client.post(url, **kwargs)
+        resp.raise_for_status()
+        return resp.json()
+
     def fetch_enabled_sources(self, *, fallback_defaults: bool = False) -> list[dict[str, Any]]:
         try:
             resp = self._client.get(f"{self.base_url}/sources", timeout=10.0)
@@ -80,51 +104,45 @@ class IngestApiClient:
         """목록에서 발견된 post_id들의 기존 DB 저장 상태를 일괄 조회합니다."""
         statuses: dict[str, dict[str, Any]] = {}
         unique_ids = list(dict.fromkeys(pid for pid in post_ids if pid))
-        for i in range(0, len(unique_ids), batch_size):
-            req = PostStatusRequest(post_ids=unique_ids[i : i + batch_size])
-            resp = self._client.post(f"{self.base_url}/posts/status", json=req.model_dump(), timeout=20.0)
-            resp.raise_for_status()
-            statuses.update(resp.json().get("statuses") or {})
+        for batch in chunked(unique_ids, batch_size):
+            req = PostStatusRequest(post_ids=list(batch))
+            body = self._post_json(f"{self.base_url}/posts/status", req.model_dump(), timeout=20.0)
+            statuses.update(body.get("statuses") or {})
         return statuses
 
     def send_metric_updates(self, updates: Sequence[PostMetricUpdate], batch_size: int = 100) -> int:
         """상세 크롤링 없이 목록 지표만으로 기존 글 반응지표를 0원 갱신합니다."""
         total_updated = 0
-        items = list(updates)
-        for i in range(0, len(items), batch_size):
-            req = PostMetricsBatchRequest(updates=items[i : i + batch_size])
-            resp = self._client.post(f"{self.base_url}/posts/metrics", json=req.model_dump(), timeout=30.0)
-            resp.raise_for_status()
-            total_updated += int(resp.json().get("updated", 0))
+        for batch in chunked(list(updates), batch_size):
+            req = PostMetricsBatchRequest(updates=list(batch))
+            body = self._post_json(f"{self.base_url}/posts/metrics", req.model_dump(), timeout=30.0)
+            total_updated += int(body.get("updated", 0))
         return total_updated
 
     def update_source_checkpoint(self, source_id: str, synced_through_at: str) -> None:
         """구멍 없이 수집 완료된 체크포인트 시각을 백엔드 crawl_sources에 반영합니다."""
         req = SourceSyncCheckpointRequest(source_id=source_id, synced_through_at=synced_through_at)
-        resp = self._client.post(f"{self.base_url}/sources/checkpoint", json=req.model_dump(), timeout=15.0)
-        resp.raise_for_status()
+        self._post_json(f"{self.base_url}/sources/checkpoint", req.model_dump(), timeout=15.0)
 
     def send_posts(self, posts: list[RawPost], batch_size: int = DEFAULT_INGEST_BATCH_SIZE) -> int:
         total_accepted = 0
-        for i in range(0, len(posts), batch_size):
-            req = IngestBatchRequest(posts=posts[i : i + batch_size])
-            resp = self._client.post(self.ingest_url, json=req.model_dump())
-            resp.raise_for_status()
-            total_accepted += int(resp.json().get("accepted", 0))
+        for batch in chunked(posts, batch_size):
+            req = IngestBatchRequest(posts=list(batch))
+            body = self._post_json(self.ingest_url, req.model_dump())
+            total_accepted += int(body.get("accepted", 0))
         return total_accepted
 
 
-def _matches_source_filter(src: dict[str, Any], source_filter: str) -> bool:
+def matches_source_filter(src: dict[str, Any], source_filter: str) -> bool:
     if source_filter == "all":
         return True
     sid = str(src.get("source_id", ""))
     stype = str(src.get("source_type", ""))
-    alias_map = {"dc": "dcinside", "naver": "naver_cafe"}
-    target_type = alias_map.get(source_filter, source_filter)
+    target_type = _SOURCE_FILTER_ALIASES.get(source_filter, source_filter)
     return sid == source_filter or stype == target_type
 
 
-def _build_collector(src: dict[str, Any]) -> BaseCollector:
+def build_collector(src: dict[str, Any]) -> BaseCollector:
     stype = src["source_type"]
     cfg = src.get("config") or {}
     common = {
@@ -147,6 +165,11 @@ def _build_collector(src: dict[str, Any]) -> BaseCollector:
             **common,
         )
     raise ValueError(f"Unsupported source_type: {stype}")
+
+
+# 하위 호환 별칭
+_matches_source_filter = matches_source_filter
+_build_collector = build_collector
 
 
 def compute_sync_window(
@@ -177,6 +200,28 @@ def compute_sync_window(
     return now - timedelta(hours=initial_hours), refresh_cutoff
 
 
+def _build_metric_update_if_changed(
+    item: Mapping[str, Any],
+    existing: Mapping[str, Any],
+    *,
+    post_id: str,
+    refresh_cutoff: datetime,
+) -> PostMetricUpdate | None:
+    item_dt = parse_iso_kst(item.get("posted_at"))
+    if item_dt is None or item_dt < refresh_cutoff:
+        return None
+
+    current = (int(item.get("like_count") or 0), int(item.get("view_count") or 0), int(item.get("comment_count") or 0))
+    saved = (
+        int(existing.get("like_count") or 0),
+        int(existing.get("view_count") or 0),
+        int(existing.get("comment_count") or 0),
+    )
+    if current == saved:
+        return None
+    return PostMetricUpdate(post_id=post_id, like_count=current[0], view_count=current[1], comment_count=current[2])
+
+
 def plan_source_collection(
     list_items: Sequence[dict[str, Any]],
     known_statuses: Mapping[str, Mapping[str, Any]],
@@ -198,58 +243,36 @@ def plan_source_collection(
             missing_items.append(item)
             continue
 
-        item_dt = parse_iso_kst(item.get("posted_at"))
-        if item_dt is None or item_dt < refresh_cutoff:
-            continue
-
-        like_c = int(item.get("like_count") or 0)
-        view_c = int(item.get("view_count") or 0)
-        cmt_c = int(item.get("comment_count") or 0)
-        if (
-            like_c != int(existing.get("like_count") or 0)
-            or view_c != int(existing.get("view_count") or 0)
-            or cmt_c != int(existing.get("comment_count") or 0)
-        ):
-            metric_updates.append(
-                PostMetricUpdate(post_id=post_id, like_count=like_c, view_count=view_c, comment_count=cmt_c)
-            )
+        if update := _build_metric_update_if_changed(item, existing, post_id=post_id, refresh_cutoff=refresh_cutoff):
+            metric_updates.append(update)
 
     if max_details is not None and len(missing_items) > max_details:
         return missing_items[:max_details], metric_updates, True
     return missing_items, metric_updates, False
 
 
-def _sync_single_source(
-    src: dict[str, Any],
-    *,
-    now: datetime,
-    status_lookup: Callable[[Sequence[str]], dict[str, dict[str, Any]]] | None = None,
-    max_pages_override: int | None = None,
-    max_details_override: int | None = None,
-    refresh_hours_override: int | None = None,
-    lookback_hours_override: int | None = None,
-    collector_factory: Callable[[dict[str, Any]], BaseCollector] = _build_collector,
-) -> SourceSyncResult:
+def _sync_single_source(src: dict[str, Any], options: _SyncOptions) -> SourceSyncResult:
     source_id = str(src["source_id"])
-    max_pages = max_pages_override or int(src.get("max_pages") or src.get("pages") or 20)
+    max_pages = options.max_pages_override or int(src.get("max_pages") or src.get("pages") or 20)
     max_details = (
-        max_details_override
-        if max_details_override is not None
+        options.max_details_override
+        if options.max_details_override is not None
         else int(src.get("max_details_per_run", 60))
     )
     stop_before, refresh_cutoff = compute_sync_window(
         src,
-        now,
-        refresh_hours_override=refresh_hours_override,
-        lookback_hours_override=lookback_hours_override,
+        options.now,
+        refresh_hours_override=options.refresh_hours_override,
+        lookback_hours_override=options.lookback_hours_override,
     )
+    factory = options.collector_factory or build_collector
 
     try:
-        collector = collector_factory(src)
+        collector = factory(src)
         list_items, reached_boundary = collector.scan_list(stop_before=stop_before, max_pages=max_pages)
         known_statuses = (
-            status_lookup([str(item["post_id"]) for item in list_items if item.get("post_id")])
-            if status_lookup and list_items
+            options.status_lookup([str(item["post_id"]) for item in list_items if item.get("post_id")])
+            if options.status_lookup and list_items
             else {}
         )
         to_fetch, metric_updates, truncated = plan_source_collection(
@@ -261,7 +284,7 @@ def _sync_single_source(
         posts, all_details_ok = collector.collect_items(to_fetch)
 
         next_checkpoint = (
-            now.isoformat(timespec="seconds")
+            options.now.isoformat(timespec="seconds")
             if (reached_boundary and not truncated and all_details_ok)
             else None
         )
@@ -289,35 +312,34 @@ def sync_sources(
     sources: list[dict[str, Any]],
     *,
     now: datetime | None = None,
-    status_lookup: Callable[[Sequence[str]], dict[str, dict[str, Any]]] | None = None,
+    status_lookup: StatusLookupFn | None = None,
     max_pages_override: int | None = None,
     max_details_override: int | None = None,
     refresh_hours_override: int | None = None,
     lookback_hours_override: int | None = None,
-    collector_factory: Callable[[dict[str, Any]], BaseCollector] = _build_collector,
+    collector_factory: CollectorFactory = build_collector,
 ) -> list[SourceSyncResult]:
     """활성 수집 소스들을 스레드 풀로 병렬 증분 수집합니다."""
     if not sources:
         return []
-    scan_now = now or now_kst()
-    common_kwargs: dict[str, Any] = {
-        "now": scan_now,
-        "status_lookup": status_lookup,
-        "max_pages_override": max_pages_override,
-        "max_details_override": max_details_override,
-        "refresh_hours_override": refresh_hours_override,
-        "lookback_hours_override": lookback_hours_override,
-        "collector_factory": collector_factory,
-    }
+    options = _SyncOptions(
+        now=now or now_kst(),
+        status_lookup=status_lookup,
+        max_pages_override=max_pages_override,
+        max_details_override=max_details_override,
+        refresh_hours_override=refresh_hours_override,
+        lookback_hours_override=lookback_hours_override,
+        collector_factory=collector_factory,
+    )
     if len(sources) == 1:
-        return [_sync_single_source(sources[0], **common_kwargs)]
+        return [_sync_single_source(sources[0], options)]
 
     with ThreadPoolExecutor(max_workers=min(len(sources), 8), thread_name_prefix="collector") as pool:
-        futures = [pool.submit(_sync_single_source, src, **common_kwargs) for src in sources]
+        futures = [pool.submit(_sync_single_source, src, options) for src in sources]
         return [fut.result() for fut in futures]
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="먹거리 핫딜 Edge 수집기 (무누락 Lookback 증분 수집)")
     parser.add_argument("--source", default="all", help="수집할 소스 필터 (all | dc | naver | 특정 source_id)")
     parser.add_argument(
@@ -327,8 +349,29 @@ def main() -> None:
     parser.add_argument("--lookback-hours", type=int, default=None, help="강제 백필 시간 범위(시간) 오버라이드")
     parser.add_argument("--refresh-hours", type=int, default=None, help="기존 글 반응지표 갱신 시간 범위(시간)")
     parser.add_argument("--dry-run", action="store_true", help="/ingest 전송 없이 수집 결과만 출력")
-    args = parser.parse_args()
+    return parser
 
+
+def _flush_sync_results(api: IngestApiClient, results: Sequence[SourceSyncResult], cfg: Settings) -> None:
+    all_posts = [post for res in results for post in res.posts]
+    all_metrics = [upd for res in results for upd in res.metric_updates]
+
+    if all_posts:
+        accepted = api.send_posts(all_posts)
+        logger.info("Sent %d post(s) to %s (accepted=%d)", len(all_posts), cfg.ingest_api_url, accepted)
+
+    if all_metrics:
+        updated = api.send_metric_updates(all_metrics)
+        logger.info("Refreshed metrics for %d existing post(s) (0 LLM cost)", updated)
+
+    for res in results:
+        if res.next_checkpoint:
+            api.update_source_checkpoint(res.source_id, res.next_checkpoint)
+            logger.info("Advanced checkpoint for '%s' -> %s", res.source_id, res.next_checkpoint)
+
+
+def main() -> None:
+    args = _build_arg_parser().parse_args()
     configure_logging()
     cfg = get_settings()
 
@@ -344,7 +387,7 @@ def main() -> None:
             )
             sys.exit(1)
 
-        target_sources = [s for s in sources if _matches_source_filter(s, args.source)]
+        target_sources = [s for s in sources if matches_source_filter(s, args.source)]
         if not target_sources:
             logger.warning("실행할 활성 수집 소스가 없습니다 (filter=%s).", args.source)
             return
@@ -376,18 +419,7 @@ def main() -> None:
                 print(f"[{p.post_id}] {p.title} (댓글 {len(p.comments)}개, 이미지 {len(p.images)}장) -> {p.post_url}")
             return
 
-        if all_posts:
-            accepted = api.send_posts(all_posts)
-            logger.info("Sent %d post(s) to %s (accepted=%d)", len(all_posts), cfg.ingest_api_url, accepted)
-
-        if all_metrics:
-            updated = api.send_metric_updates(all_metrics)
-            logger.info("Refreshed metrics for %d existing post(s) (0 LLM cost)", updated)
-
-        for res in results:
-            if res.next_checkpoint:
-                api.update_source_checkpoint(res.source_id, res.next_checkpoint)
-                logger.info("Advanced checkpoint for '%s' -> %s", res.source_id, res.next_checkpoint)
+        _flush_sync_results(api, results, cfg)
 
 
 if __name__ == "__main__":

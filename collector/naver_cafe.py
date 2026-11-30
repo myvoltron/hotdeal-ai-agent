@@ -10,12 +10,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from collector.base import (
-    BaseCollector,
-    extract_action_urls,
-    extract_html_media,
-    parse_iso_kst,
-)
+from collector.base import BaseCollector, extract_action_urls, extract_html_media
 from shared.config import KST, now_kst_iso
 from shared.schemas import RawPost
 
@@ -79,8 +74,9 @@ class NaverCafeCollector(BaseCollector):
             return True
         if not isinstance(body, dict):
             return False
-        err_code = str(body.get("errorCode") or body.get("message", {}).get("error", {}).get("code") or "")
-        err_msg = str(body.get("errorMessage") or body.get("message", {}).get("error", {}).get("msg") or "")
+        err_obj = body.get("message", {}).get("error", {}) if isinstance(body.get("message"), dict) else {}
+        err_code = str(body.get("errorCode") or err_obj.get("code") or "")
+        err_msg = str(body.get("errorMessage") or err_obj.get("msg") or "")
         err_text = f"{err_code} {err_msg}".lower()
         return any(token in err_text for token in ("login", "auth", "permission", "로그인", "권한"))
 
@@ -97,66 +93,58 @@ class NaverCafeCollector(BaseCollector):
         try:
             data = resp.json()
         except Exception:
-            if self._is_member_only_response(resp.status_code):
-                return None, True
-            if raise_on_error:
-                resp.raise_for_status()
-            return None, False
+            data = None
 
         if self._is_member_only_response(resp.status_code, data):
             return None, True
         if raise_on_error:
             resp.raise_for_status()
-        elif resp.status_code != 200:
+        if data is None or resp.status_code != 200:
             return None, False
         return data, False
 
     def _article_url(self, article_id: str) -> str:
         return f"https://cafe.naver.com/f-e/cafes/{self.club_id}/articles/{article_id}"
 
+    def _parse_article_entry(self, entry: Any, menu_id: str) -> dict[str, Any] | None:
+        if not isinstance(entry, dict):
+            return None
+        entry_type = entry.get("type")
+        if entry_type and entry_type != "ARTICLE":
+            return None
+
+        item = entry.get("item") if isinstance(entry.get("item"), dict) else entry
+        if item.get("blindArticle") or item.get("notice") or item.get("isNotice"):
+            return None
+
+        article_id = str(item.get("articleId") or "").strip()
+        subject = str(item.get("subject") or "").strip()
+        if not article_id or not subject:
+            return None
+
+        head_name = str(item.get("headName") or "").strip()
+        title = f"[{head_name}] {subject}" if head_name and f"[{head_name}]" not in subject else subject
+        writer_info = item.get("writerInfo") or {}
+        return {
+            "article_id": article_id,
+            "source_post_id": article_id,
+            "post_id": f"{self.source_name}#{article_id}",
+            "menu_id": menu_id,
+            "title": title,
+            "author": str(writer_info.get("nickName") or item.get("writerNickname") or "").strip(),
+            "author_id": str(writer_info.get("memberKey") or item.get("writerId") or "").strip(),
+            "posted_at": _timestamp_ms_to_iso(item.get("writeDateTimestamp")),
+            "post_url": self._article_url(article_id),
+            "represent_image": str(item.get("representImage") or "").strip(),
+            "like_count": int(item.get("likeCount") or 0),
+            "view_count": int(item.get("readCount") or 0),
+            "comment_count": int(item.get("commentCount") or 0),
+        }
+
     def parse_list_payload(self, data: dict[str, Any], menu_id: str) -> list[dict[str, Any]]:
         """v1 boardlist JSON 응답에서 일반 최신글 목록과 좋아요/조회수/댓글수를 추출합니다."""
-        results: list[dict[str, Any]] = []
-        for entry in data.get("result", {}).get("articleList", []):
-            if not isinstance(entry, dict):
-                continue
-            entry_type = entry.get("type")
-            if entry_type and entry_type != "ARTICLE":
-                continue
-
-            item = entry.get("item") if isinstance(entry.get("item"), dict) else entry
-            if item.get("blindArticle") or item.get("notice") or item.get("isNotice"):
-                continue
-
-            article_id = str(item.get("articleId") or "").strip()
-            subject = str(item.get("subject") or "").strip()
-            if not article_id or not subject:
-                continue
-
-            head_name = str(item.get("headName") or "").strip()
-            title = f"[{head_name}] {subject}" if head_name and f"[{head_name}]" not in subject else subject
-            writer_info = item.get("writerInfo") or {}
-            author = str(writer_info.get("nickName") or item.get("writerNickname") or "").strip()
-            author_id = str(writer_info.get("memberKey") or item.get("writerId") or "").strip()
-
-            results.append(
-                {
-                    "article_id": article_id,
-                    "source_post_id": article_id,
-                    "post_id": f"{self.source_name}#{article_id}",
-                    "menu_id": menu_id,
-                    "title": title,
-                    "author": author,
-                    "author_id": author_id,
-                    "posted_at": _timestamp_ms_to_iso(item.get("writeDateTimestamp")),
-                    "post_url": self._article_url(article_id),
-                    "represent_image": str(item.get("representImage") or "").strip(),
-                    "like_count": int(item.get("likeCount") or 0),
-                    "view_count": int(item.get("readCount") or 0),
-                    "comment_count": int(item.get("commentCount") or 0),
-                }
-            )
-        return results
+        articles = data.get("result", {}).get("articleList", [])
+        return [parsed for entry in articles if (parsed := self._parse_article_entry(entry, menu_id)) is not None]
 
     def _fetch_list_page(self, menu_id: str, page: int) -> list[dict[str, Any]]:
         data, member_only = self._get_json_public(
@@ -202,11 +190,10 @@ class NaverCafeCollector(BaseCollector):
         article_id: str,
         menu_id: str,
     ) -> tuple[str, list[str], list[str], list[str], int] | None:
-        referer = self._article_url(article_id)
         data, member_only = self._get_json_public(
             _DETAIL_API_TMPL.format(club_id=self.club_id, article_id=article_id),
             params={"query": "", "menuId": menu_id, "boardType": "L", "useCafeId": "true", "requestFrom": "A"},
-            referer=referer,
+            referer=self._article_url(article_id),
         )
         if member_only:
             logger.debug("Skipping member-only article #%s", article_id)
@@ -248,38 +235,17 @@ class NaverCafeCollector(BaseCollector):
         all_menus_reached = True
 
         for menu_id in self.menu_ids:
-            menu_reached = stop_before is None
-            for page in range(1, max_pages + 1):
-                try:
-                    page_items = self._fetch_list_page(menu_id=menu_id, page=page)
-                except Exception as exc:
-                    logger.error("Failed to fetch Naver Cafe menu=%s page=%d: %s", menu_id, page, exc)
-                    menu_reached = False
-                    break
-
-                if not page_items:
-                    menu_reached = True
-                    break
-
-                page_has_recent = False
-                for item in page_items:
-                    item_dt = parse_iso_kst(item.get("posted_at"))
-                    if stop_before is not None and item_dt is not None and item_dt < stop_before:
-                        continue
-                    page_has_recent = True
-                    if item["article_id"] not in seen_ids:
-                        seen_ids.add(item["article_id"])
-                        list_items.append(item)
-
-                if stop_before is not None and not page_has_recent:
-                    menu_reached = True
-                    break
-
-                if page < max_pages:
-                    self.delay(0.5, 1.2)
-
-            if not menu_reached:
-                all_menus_reached = False
+            menu_items, menu_reached = self._scan_pages(
+                lambda page, mid=menu_id: self._fetch_list_page(menu_id=mid, page=page),
+                id_key="article_id",
+                stop_before=stop_before,
+                max_pages=max_pages,
+                delay_range=(0.5, 1.2),
+                seen_ids=seen_ids,
+                error_context=f"Naver Cafe menu={menu_id}",
+            )
+            list_items.extend(menu_items)
+            all_menus_reached = all_menus_reached and menu_reached
             self.delay(0.3, 0.8)
 
         list_items.sort(key=lambda x: str(x.get("posted_at") or ""), reverse=True)
@@ -299,22 +265,12 @@ class NaverCafeCollector(BaseCollector):
         if not image_urls and item.get("represent_image"):
             image_urls = [item["represent_image"]]
 
-        post_url = item["post_url"]
-        encoded_images = self.download_and_encode_images(image_urls, referer=post_url, max_images=self.max_images)
-        return RawPost(
-            source=self.source_name,
-            source_post_id=item["article_id"],
-            title=item["title"],
+        return self._build_raw_post(
+            item,
             content=content,
             comments=comments,
             image_urls=image_urls,
             action_urls=action_urls,
-            images=encoded_images,
-            post_url=post_url,
-            posted_at=item["posted_at"],
-            author=item["author"],
-            author_id=item.get("author_id", ""),
-            like_count=item["like_count"],
-            view_count=item["view_count"],
-            comment_count=max(item["comment_count"], detail_comment_count),
+            max_images=self.max_images,
+            comment_count=max(int(item.get("comment_count") or 0), detail_comment_count),
         )
