@@ -13,7 +13,7 @@ from botocore.exceptions import ClientError
 from backend.db.client import STATUS_EXPIRES_INDEX, ensure_tables_exist, get_dynamodb_resource
 from shared.config import Settings, get_settings, now_kst_iso
 from shared.defaults import DEFAULT_BLOCK_RULES, DEFAULT_CRAWL_SOURCES
-from shared.domain import matches_keyword, merge_deal_fields
+from shared.domain import chunked, matches_keyword, merge_deal_fields
 from shared.schemas import DealRecord, PostMetricUpdate, PostRecord
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,32 @@ def _normalize_decimals(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {k: _normalize_decimals(v) for k, v in obj.items()}
     return obj
+
+
+def _extract_post_status(raw: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    item = _normalize_decimals(raw)
+    pid = str(item.get("post_id") or "")
+    if not pid:
+        return None
+    return pid, {
+        "post_id": pid,
+        "like_count": int(item.get("like_count") or 0),
+        "view_count": int(item.get("view_count") or 0),
+        "comment_count": int(item.get("comment_count") or 0),
+        "last_seen_at": str(item.get("last_seen_at") or ""),
+    }
+
+
+def _sort_deals(items: list[dict[str, Any]], sort_by: str) -> None:
+    if sort_by == "popular":
+        items.sort(
+            key=lambda d: (
+                -(int(d.get("max_like_count", 0)) + int(d.get("mention_count", 1)) * 5),
+                d.get("expires_at", ""),
+            )
+        )
+    elif sort_by == "recent":
+        items.sort(key=lambda d: str(d.get("created_at") or d.get("posted_at") or ""), reverse=True)
 
 
 class HotdealRepository:
@@ -86,8 +112,8 @@ class HotdealRepository:
 
         table_name = self.settings.posts_table
         result: dict[str, dict[str, Any]] = {}
-        for i in range(0, len(unique_ids), 100):
-            keys: list[dict[str, Any]] = [{"post_id": pid} for pid in unique_ids[i : i + 100]]
+        for id_batch in chunked(unique_ids, 100):
+            keys: list[dict[str, Any]] = [{"post_id": pid} for pid in id_batch]
             while keys:
                 resp = self.dynamodb.batch_get_item(
                     RequestItems={
@@ -98,16 +124,8 @@ class HotdealRepository:
                     }
                 )
                 for raw in resp.get("Responses", {}).get(table_name, []):
-                    item = _normalize_decimals(raw)
-                    pid = str(item.get("post_id") or "")
-                    if pid:
-                        result[pid] = {
-                            "post_id": pid,
-                            "like_count": int(item.get("like_count") or 0),
-                            "view_count": int(item.get("view_count") or 0),
-                            "comment_count": int(item.get("comment_count") or 0),
-                            "last_seen_at": str(item.get("last_seen_at") or ""),
-                        }
+                    if parsed := _extract_post_status(raw):
+                        result[parsed[0]] = parsed[1]
                 keys = resp.get("UnprocessedKeys", {}).get(table_name, {}).get("Keys", [])
         return result
 
@@ -177,14 +195,13 @@ class HotdealRepository:
         existing = self.get_deal(deal_id)
         if not existing:
             return
-        new_like = max(int(existing.get("max_like_count", 0)), int(like_count))
-        new_view = max(int(existing.get("max_view_count", 0)), int(view_count))
-        new_cmt = max(int(existing.get("max_comment_count", 0)), int(comment_count))
-        if (
-            new_like == existing.get("max_like_count", 0)
-            and new_view == existing.get("max_view_count", 0)
-            and new_cmt == existing.get("max_comment_count", 0)
-        ):
+        prev = (
+            int(existing.get("max_like_count", 0)),
+            int(existing.get("max_view_count", 0)),
+            int(existing.get("max_comment_count", 0)),
+        )
+        updated = (max(prev[0], int(like_count)), max(prev[1], int(view_count)), max(prev[2], int(comment_count)))
+        if updated == prev:
             return
         self.deals_table.update_item(
             Key={"deal_id": deal_id},
@@ -192,9 +209,9 @@ class HotdealRepository:
                 "SET max_like_count = :ml, max_view_count = :mv, max_comment_count = :mc, updated_at = :ts"
             ),
             ExpressionAttributeValues={
-                ":ml": new_like,
-                ":mv": new_view,
-                ":mc": new_cmt,
+                ":ml": updated[0],
+                ":mv": updated[1],
+                ":mc": updated[2],
                 ":ts": now_kst_iso(),
             },
         )
@@ -236,15 +253,7 @@ class HotdealRepository:
             if sort_by == "expires" and len(items) >= limit:
                 return items
 
-        if sort_by == "popular":
-            items.sort(
-                key=lambda d: (
-                    -(int(d.get("max_like_count", 0)) + int(d.get("mention_count", 1)) * 5),
-                    d.get("expires_at", ""),
-                )
-            )
-        elif sort_by == "recent":
-            items.sort(key=lambda d: str(d.get("created_at") or d.get("posted_at") or ""), reverse=True)
+        _sort_deals(items, sort_by)
         return items[:limit]
 
     def expire_overdue_deals(self, now_iso: str | None = None) -> int:

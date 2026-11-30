@@ -118,6 +118,16 @@ def json_response(status_code: int, body: Any) -> dict[str, Any]:
     }
 
 
+def resolve_ingest_storage(
+    bucket_name: str | None = None,
+    queue_url: str | None = None,
+) -> tuple[str, str]:
+    """S3 Claim-Check 버킷명과 SQS 큐 URL을 인자 우선 -> 환경변수 순으로 해석합니다."""
+    target_bucket = bucket_name if bucket_name is not None else os.getenv("INGEST_BUCKET_NAME", "").strip()
+    target_queue = queue_url if queue_url is not None else os.getenv("INGEST_QUEUE_URL", "").strip()
+    return target_bucket, target_queue
+
+
 def enqueue_ingest_batch(
     payload: IngestBatchRequest,
     *,

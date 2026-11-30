@@ -6,9 +6,9 @@ import hmac
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from backend.db import HotdealRepository
 from backend.handlers.runtime import (
@@ -19,6 +19,7 @@ from backend.handlers.runtime import (
     get_lambda_repository,
     get_runtime_settings,
     json_response,
+    resolve_ingest_storage,
 )
 from backend.services.briefing import run_briefing
 from backend.services.chat_agent import HotdealChatService
@@ -38,12 +39,86 @@ from shared.schemas import (
 
 logger = logging.getLogger(__name__)
 
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
 
 def _extract_route(event: dict[str, Any]) -> tuple[str, str]:
     http_ctx = (event.get("requestContext") or {}).get("http") or {}
     method = str(http_ctx.get("method") or event.get("httpMethod") or "GET").upper()
     raw_path = str(event.get("rawPath") or event.get("path") or "/")
     return method, "/" + raw_path.strip("/")
+
+
+def _parse_json_body(event: dict[str, Any], model_cls: type[ModelT]) -> tuple[ModelT | None, dict[str, Any] | None]:
+    try:
+        return model_cls.model_validate_json(decode_event_body(event) or "{}"), None
+    except ValidationError as exc:
+        return None, json_response(422, {"detail": exc.errors()})
+
+
+def _handle_sources(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
+    query = event.get("queryStringParameters") or {}
+    include_disabled = str(query.get("include_disabled", "")).lower() in ("1", "true", "yes")
+    rows = repo.list_crawl_sources(enabled_only=not include_disabled)
+    return json_response(200, [CrawlSourceConfig.model_validate(r).model_dump() for r in rows])
+
+
+def _handle_checkpoint(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
+    cp, err = _parse_json_body(event, SourceSyncCheckpointRequest)
+    if err or cp is None:
+        return err  # type: ignore[return-value]
+    repo.update_crawl_source_checkpoint(cp.source_id, cp.synced_through_at)
+    return json_response(200, {"status": "ok", "source_id": cp.source_id, "synced_through_at": cp.synced_through_at})
+
+
+def _handle_posts_status(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
+    req, err = _parse_json_body(event, PostStatusRequest)
+    if err or req is None:
+        return err  # type: ignore[return-value]
+    raw_statuses = repo.get_posts_status(req.post_ids)
+    statuses = {pid: PostStatusItem.model_validate(data) for pid, data in raw_statuses.items()}
+    return json_response(200, PostStatusResponse(statuses=statuses).model_dump())
+
+
+def _handle_posts_metrics(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
+    metrics_req, err = _parse_json_body(event, PostMetricsBatchRequest)
+    if err or metrics_req is None:
+        return err  # type: ignore[return-value]
+    updated = repo.refresh_posts_metrics(metrics_req.updates)
+    return json_response(200, {"updated": updated})
+
+
+def _handle_ingest(
+    event: dict[str, Any],
+    cfg: Settings,
+    *,
+    s3_client: Any | None,
+    sqs_client: Any | None,
+    bucket_name: str | None,
+    queue_url: str | None,
+) -> dict[str, Any]:
+    payload, err = _parse_json_body(event, IngestBatchRequest)
+    if err or payload is None:
+        return err  # type: ignore[return-value]
+
+    queued_ids = [post.post_id for post in payload.posts]
+    if payload.posts:
+        target_bucket, target_queue = resolve_ingest_storage(bucket_name, queue_url)
+        if not target_bucket or not target_queue:
+            logger.error("INGEST_BUCKET_NAME or INGEST_QUEUE_URL is not configured.")
+            return json_response(500, {"detail": "Ingest queue storage is not configured"})
+
+        key = enqueue_ingest_batch(
+            payload,
+            bucket=target_bucket,
+            queue_url=target_queue,
+            region=cfg.aws_region,
+            s3_client=s3_client,
+            sqs_client=sqs_client,
+        )
+        logger.info("Enqueued %d post(s) via s3://%s/%s", len(queued_ids), target_bucket, key)
+
+    return json_response(202, IngestBatchResponse(accepted=len(queued_ids), queued_ids=queued_ids).model_dump())
 
 
 def ingest_handler(
@@ -71,69 +146,25 @@ def ingest_handler(
     if not hmac.compare_digest(get_header(event, "X-API-Key"), cfg.ingest_api_key):
         return json_response(401, {"detail": "Invalid API Key"})
 
-    if method == "GET" and path.endswith("/sources"):
-        query = event.get("queryStringParameters") or {}
-        include_disabled = str(query.get("include_disabled", "")).lower() in ("1", "true", "yes")
-        active_repo = repo or get_lambda_repository(cfg)
-        rows = active_repo.list_crawl_sources(enabled_only=not include_disabled)
-        return json_response(200, [CrawlSourceConfig.model_validate(r).model_dump() for r in rows])
-
-    if method == "POST" and path.endswith("/sources/checkpoint"):
-        try:
-            cp = SourceSyncCheckpointRequest.model_validate_json(decode_event_body(event) or "{}")
-        except ValidationError as exc:
-            return json_response(422, {"detail": exc.errors()})
-        active_repo = repo or get_lambda_repository(cfg)
-        active_repo.update_crawl_source_checkpoint(cp.source_id, cp.synced_through_at)
-        return json_response(
-            200,
-            {"status": "ok", "source_id": cp.source_id, "synced_through_at": cp.synced_through_at},
+    if method == "POST" and path.endswith("/ingest"):
+        return _handle_ingest(
+            event,
+            cfg,
+            s3_client=s3_client,
+            sqs_client=sqs_client,
+            bucket_name=bucket_name,
+            queue_url=queue_url,
         )
 
-    if method == "POST" and path.endswith("/posts/status"):
-        try:
-            req = PostStatusRequest.model_validate_json(decode_event_body(event) or "{}")
-        except ValidationError as exc:
-            return json_response(422, {"detail": exc.errors()})
-        active_repo = repo or get_lambda_repository(cfg)
-        raw_statuses = active_repo.get_posts_status(req.post_ids)
-        statuses = {pid: PostStatusItem.model_validate(data) for pid, data in raw_statuses.items()}
-        return json_response(200, PostStatusResponse(statuses=statuses).model_dump())
-
-    if method == "POST" and path.endswith("/posts/metrics"):
-        try:
-            metrics_req = PostMetricsBatchRequest.model_validate_json(decode_event_body(event) or "{}")
-        except ValidationError as exc:
-            return json_response(422, {"detail": exc.errors()})
-        active_repo = repo or get_lambda_repository(cfg)
-        updated = active_repo.refresh_posts_metrics(metrics_req.updates)
-        return json_response(200, {"updated": updated})
-
-    if method == "POST" and path.endswith("/ingest"):
-        try:
-            payload = IngestBatchRequest.model_validate_json(decode_event_body(event) or "{}")
-        except ValidationError as exc:
-            return json_response(422, {"detail": exc.errors()})
-
-        queued_ids = [post.post_id for post in payload.posts]
-        if payload.posts:
-            target_bucket = bucket_name if bucket_name is not None else os.getenv("INGEST_BUCKET_NAME", "").strip()
-            target_queue = queue_url if queue_url is not None else os.getenv("INGEST_QUEUE_URL", "").strip()
-            if not target_bucket or not target_queue:
-                logger.error("INGEST_BUCKET_NAME or INGEST_QUEUE_URL is not configured.")
-                return json_response(500, {"detail": "Ingest queue storage is not configured"})
-
-            key = enqueue_ingest_batch(
-                payload,
-                bucket=target_bucket,
-                queue_url=target_queue,
-                region=cfg.aws_region,
-                s3_client=s3_client,
-                sqs_client=sqs_client,
-            )
-            logger.info("Enqueued %d post(s) via s3://%s/%s", len(queued_ids), target_bucket, key)
-
-        return json_response(202, IngestBatchResponse(accepted=len(queued_ids), queued_ids=queued_ids).model_dump())
+    repo_routes = (
+        ("GET", "/sources", _handle_sources),
+        ("POST", "/sources/checkpoint", _handle_checkpoint),
+        ("POST", "/posts/status", _handle_posts_status),
+        ("POST", "/posts/metrics", _handle_posts_metrics),
+    )
+    for route_method, suffix, handler in repo_routes:
+        if method == route_method and path.endswith(suffix):
+            return handler(event, repo or get_lambda_repository(cfg))
 
     return json_response(404, {"detail": "Not Found"})
 
