@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -14,7 +14,7 @@ from backend.db.client import STATUS_EXPIRES_INDEX, ensure_tables_exist, get_dyn
 from shared.config import Settings, get_settings, now_kst_iso
 from shared.defaults import DEFAULT_BLOCK_RULES, DEFAULT_CRAWL_SOURCES
 from shared.domain import matches_keyword, merge_deal_fields
-from shared.schemas import DealRecord, PostRecord
+from shared.schemas import DealRecord, PostMetricUpdate, PostRecord
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,39 @@ class HotdealRepository:
     def get_post(self, post_id: str) -> dict[str, Any] | None:
         return self._get_item(self.posts_table, {"post_id": post_id})
 
+    def get_posts_status(self, post_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """BatchGetItem으로 게시글 존재 여부 및 최신 반응지표를 일괄 조회합니다 (최대 100건 청크)."""
+        unique_ids = list(dict.fromkeys(pid.strip() for pid in post_ids if pid and pid.strip()))
+        if not unique_ids:
+            return {}
+
+        table_name = self.settings.posts_table
+        result: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(unique_ids), 100):
+            keys: list[dict[str, Any]] = [{"post_id": pid} for pid in unique_ids[i : i + 100]]
+            while keys:
+                resp = self.dynamodb.batch_get_item(
+                    RequestItems={
+                        table_name: {
+                            "Keys": keys,
+                            "ProjectionExpression": "post_id, like_count, view_count, comment_count, last_seen_at",
+                        }
+                    }
+                )
+                for raw in resp.get("Responses", {}).get(table_name, []):
+                    item = _normalize_decimals(raw)
+                    pid = str(item.get("post_id") or "")
+                    if pid:
+                        result[pid] = {
+                            "post_id": pid,
+                            "like_count": int(item.get("like_count") or 0),
+                            "view_count": int(item.get("view_count") or 0),
+                            "comment_count": int(item.get("comment_count") or 0),
+                            "last_seen_at": str(item.get("last_seen_at") or ""),
+                        }
+                keys = resp.get("UnprocessedKeys", {}).get(table_name, {}).get("Keys", [])
+        return result
+
     def upsert_post(self, post: PostRecord) -> None:
         self.posts_table.put_item(Item=post.to_dynamodb_item())
 
@@ -87,23 +120,48 @@ class HotdealRepository:
         like_count: int,
         view_count: int,
         comment_count: int,
-        comments: list[str],
+        comments: list[str] | None = None,
         last_seen_at: str | None = None,
     ) -> None:
-        """LLM 호출 없이 기존 게시글의 반응 지표(좋아요/조회수/댓글수)만 갱신합니다."""
+        """LLM 호출 없이 기존 게시글의 반응 지표(좋아요/조회수/댓글수)를 갱신합니다."""
+        expr = "SET like_count = :lc, view_count = :vc, comment_count = :cc, last_seen_at = :ts"
+        values: dict[str, Any] = {
+            ":lc": int(like_count),
+            ":vc": int(view_count),
+            ":cc": int(comment_count),
+            ":ts": last_seen_at or now_kst_iso(),
+        }
+        if comments is not None:
+            expr += ", comments = :cmts"
+            values[":cmts"] = comments[:20]
         self.posts_table.update_item(
             Key={"post_id": post_id},
-            UpdateExpression=(
-                "SET like_count = :lc, view_count = :vc, comment_count = :cc, comments = :cmts, last_seen_at = :ts"
-            ),
-            ExpressionAttributeValues={
-                ":lc": int(like_count),
-                ":vc": int(view_count),
-                ":cc": int(comment_count),
-                ":cmts": comments[:20],
-                ":ts": last_seen_at or now_kst_iso(),
-            },
+            UpdateExpression=expr,
+            ExpressionAttributeValues=values,
         )
+
+    def refresh_posts_metrics(self, updates: Sequence[PostMetricUpdate], now_iso: str | None = None) -> int:
+        """상세 크롤링 없이 목록 지표만으로 기존 posts 및 연결 deals의 반응지표를 0원 갱신합니다."""
+        if not updates:
+            return 0
+        ts = now_iso or now_kst_iso()
+        updated = 0
+        for item in updates:
+            existing = self.get_post(item.post_id)
+            if existing is None:
+                continue
+            self.update_post_engagement(
+                post_id=item.post_id,
+                like_count=item.like_count,
+                view_count=item.view_count,
+                comment_count=item.comment_count,
+                comments=None,
+                last_seen_at=ts,
+            )
+            if deal_id := existing.get("deal_id"):
+                self.update_deal_metrics(str(deal_id), item.like_count, item.view_count, item.comment_count)
+            updated += 1
+        return updated
 
     # ── deals (순수 정제 핫딜 영구 저장소) ────────────────────────────
 
@@ -416,6 +474,14 @@ class HotdealRepository:
         ]
         sources.sort(key=lambda s: str(s.get("source_id", "")))
         return sources
+
+    def update_crawl_source_checkpoint(self, source_id: str, synced_through_at: str) -> None:
+        """구멍 없이 전수 수집 완료된 시각(synced_through_at)을 crawl_sources에 갱신합니다."""
+        self.crawl_sources_table.update_item(
+            Key={"source_id": source_id},
+            UpdateExpression="SET synced_through_at = :st, updated_at = :ts",
+            ExpressionAttributeValues={":st": synced_through_at, ":ts": now_kst_iso()},
+        )
 
 
 def create_repository(

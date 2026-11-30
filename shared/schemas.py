@@ -77,6 +77,50 @@ class IngestBatchResponse(BaseModel):
     queued_ids: list[str]
 
 
+class PostStatusRequest(BaseModel):
+    """POST /posts/status 요청 바디 (수집기 중복/갱신 판별용)."""
+
+    post_ids: list[str] = Field(default_factory=list)
+
+
+class PostStatusItem(BaseModel):
+    """기존 저장된 게시글의 최소 상태 요약."""
+
+    post_id: str
+    like_count: int = 0
+    view_count: int = 0
+    comment_count: int = 0
+    last_seen_at: str = ""
+
+
+class PostStatusResponse(BaseModel):
+    """POST /posts/status 응답 바디."""
+
+    statuses: dict[str, PostStatusItem] = Field(default_factory=dict)
+
+
+class PostMetricUpdate(BaseModel):
+    """상세 크롤링 없이 목록 지표만으로 기존 글 반응지표를 갱신하는 항목."""
+
+    post_id: str
+    like_count: int = 0
+    view_count: int = 0
+    comment_count: int = 0
+
+
+class PostMetricsBatchRequest(BaseModel):
+    """POST /posts/metrics 요청 바디."""
+
+    updates: list[PostMetricUpdate] = Field(default_factory=list)
+
+
+class SourceSyncCheckpointRequest(BaseModel):
+    """POST /sources/checkpoint 요청 바디 (무누락 완료 시각 전진)."""
+
+    source_id: str
+    synced_through_at: str
+
+
 class RefinedPostResult(BaseModel):
     """Gemini Flash 멀티모달 Structured Output 스키마 (Stage 1 1:1 순수 추출)."""
 
@@ -297,7 +341,11 @@ class CrawlSourceConfig(BaseModel):
     source_type: Literal["dcinside", "naver_cafe"]
     name: str
     enabled: bool = True
-    pages: int = 1
+    max_pages: int = 20
+    refresh_hours: int = 6
+    max_lookback_hours: int = 168
+    max_details_per_run: int = 60
     max_comments: int = 10
     max_images: int = 3
+    synced_through_at: str | None = None
     config: dict = Field(default_factory=dict)
