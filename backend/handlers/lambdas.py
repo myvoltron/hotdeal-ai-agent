@@ -181,29 +181,11 @@ def telegram_webhook_handler(
     if chat_id is None or not text:
         return json_response(200, {"ok": True, "ignored": True})
 
-    chat_id_int = int(chat_id)
-    if cfg.telegram_chat_id is not None and chat_id_int != cfg.telegram_chat_id:
-        logger.warning("Ignoring Telegram message from unauthorized chat_id=%s", chat_id_int)
-        return json_response(200, {"ok": True, "ignored": "unauthorized_chat"})
-
     active_repo = repo or get_lambda_repository(cfg)
     active_telegram = telegram or TelegramClient(cfg)
     active_chat = chat_service or HotdealChatService(repo=active_repo, settings=cfg)
 
-    try:
-        command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
-        if command == "/start":
-            reply = active_chat.handle_start()
-        elif command == "/brief":
-            reply = active_chat.handle_brief(chat_id_int, active_telegram)
-        elif command:
-            return json_response(200, {"ok": True, "ignored": "unknown_command"})
-        else:
-            reply = active_chat.handle_question(text)
-
-        active_telegram.send_message(chat_id_int, reply)
-    except Exception as exc:
-        logger.exception("Telegram webhook error (chat_id=%s): %s", chat_id_int, exc)
-        active_telegram.send_message(chat_id_int, "처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
-
+    outcome = active_chat.dispatch_message(int(chat_id), text, active_telegram)
+    if outcome in ("ignored", "unauthorized_chat", "unknown_command"):
+        return json_response(200, {"ok": True, "ignored": outcome})
     return json_response(200, {"ok": True})

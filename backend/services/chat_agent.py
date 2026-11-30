@@ -38,7 +38,7 @@ CHAT_AGENT_SYSTEM_PROMPT = """너는 먹거리 할인 정보 전담 AI 비서야
 
 
 class HotdealChatService:
-    """로컬 Polling과 AWS Webhook Lambda 모두에서 공유하는 챗봇 핵심 로직."""
+    """개인용 대화형 텔레그램 봇 서비스 (권한 검증 · 명령 라우팅 · Gemini Tool Calling)."""
 
     def __init__(
         self,
@@ -49,6 +49,34 @@ class HotdealChatService:
         self.repo = repo
         self.settings = settings or get_settings()
         self.gemini = GeminiClient(settings=self.settings, client=genai_client)
+
+    def dispatch_message(self, chat_id: int, text: str, telegram: TelegramClient) -> str:
+        """chat_id 허용 검증 후 /start, /brief, 자연어 질문을 처리해 회신합니다."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return "ignored"
+
+        if self.settings.telegram_chat_id is not None and chat_id != self.settings.telegram_chat_id:
+            logger.warning("Ignoring Telegram message from unauthorized chat_id=%s", chat_id)
+            return "unauthorized_chat"
+
+        command = cleaned.split()[0].split("@")[0].lower() if cleaned.startswith("/") else ""
+        if command and command not in ("/start", "/brief"):
+            return "unknown_command"
+
+        try:
+            if command == "/start":
+                reply = self.handle_start()
+            elif command == "/brief":
+                reply = self.handle_brief(chat_id, telegram)
+            else:
+                reply = self.handle_question(cleaned)
+            telegram.send_message(chat_id, reply)
+            return "replied"
+        except Exception as exc:
+            logger.exception("Chat dispatch error (chat_id=%s): %s", chat_id, exc)
+            telegram.send_message(chat_id, "처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
+            return "error"
 
     def handle_start(self) -> str:
         return (
