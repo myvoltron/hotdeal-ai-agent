@@ -8,11 +8,13 @@ import logging
 import os
 from functools import lru_cache
 from typing import Any
+from uuid import uuid4
 
 import boto3
 
 from backend.db import HotdealRepository, create_repository
-from shared.config import Settings, configure_logging, get_settings
+from shared.config import Settings, configure_logging, get_settings, now_kst
+from shared.schemas import IngestBatchRequest
 
 logger = logging.getLogger(__name__)
 
@@ -114,3 +116,30 @@ def json_response(status_code: int, body: Any) -> dict[str, Any]:
         "headers": {"Content-Type": "application/json; charset=utf-8"},
         "body": json.dumps(body, ensure_ascii=False),
     }
+
+
+def enqueue_ingest_batch(
+    payload: IngestBatchRequest,
+    *,
+    bucket: str,
+    queue_url: str,
+    region: str,
+    s3_client: Any | None = None,
+    sqs_client: Any | None = None,
+) -> str:
+    """IngestBatchRequest를 S3 Claim-Check에 저장하고 SQS에 키를 전송합니다."""
+    key = f"ingest/{now_kst().strftime('%Y%m%dT%H%M%S')}_{uuid4().hex[:12]}.json"
+    s3 = s3_client or get_aws_client("s3", region)
+    sqs = sqs_client or get_aws_client("sqs", region)
+
+    s3.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=payload.model_dump_json().encode("utf-8"),
+        ContentType="application/json",
+    )
+    sqs.send_message(
+        QueueUrl=queue_url,
+        MessageBody=json.dumps({"bucket": bucket, "key": key, "count": len(payload.posts)}),
+    )
+    return key

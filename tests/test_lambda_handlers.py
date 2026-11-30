@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from backend.db import HotdealRepository
+from backend.handlers.collector import collector_handler
 from backend.handlers.lambdas import briefing_handler, ingest_handler, telegram_webhook_handler, worker_handler
 from backend.handlers.runtime import load_ssm_secrets, reset_runtime_cache
 from backend.services.chat_agent import HotdealChatService
@@ -326,3 +327,99 @@ def test_briefing_and_telegram_webhook_lambdas(
     assert any("먹거리 핫딜 비서" in msg for _, msg in telegram.sent)
     assert any("브리핑 완료" in msg for _, msg in telegram.sent)
     assert any("컴포즈 아메리카노 900원" in msg for _, msg in telegram.sent)
+
+
+def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkpoint(
+    repo: HotdealRepository,
+    test_settings: Settings,
+):
+    now_iso = now_kst_iso()
+    existing_raw = RawPost(
+        source="dc_chicken",
+        source_post_id="100",
+        title="기존 글",
+        post_url="https://example.com/100",
+        posted_at=now_iso,
+        like_count=2,
+        view_count=20,
+        comment_count=0,
+    )
+    repo.upsert_post(PostRecord.from_raw_post(existing_raw, now_iso=now_iso, is_deal=False))
+
+    class _FakeCollector:
+        def __init__(self, source_id: str) -> None:
+            self.source_id = source_id
+
+        def scan_list(self, *, stop_before=None, max_pages: int = 20):
+            items = [
+                {
+                    "source_post_id": "100",
+                    "post_id": f"{self.source_id}#100",
+                    "title": "기존 글",
+                    "post_url": "https://example.com/100",
+                    "posted_at": now_iso,
+                    "like_count": 12,
+                    "view_count": 100,
+                    "comment_count": 3,
+                }
+            ]
+            for i in range(1, 23):
+                items.append(
+                    {
+                        "source_post_id": str(200 + i),
+                        "post_id": f"{self.source_id}#{200 + i}",
+                        "title": f"신규 딜 {i}",
+                        "post_url": f"https://example.com/{200 + i}",
+                        "posted_at": now_iso,
+                        "like_count": 1,
+                        "view_count": 10,
+                        "comment_count": 0,
+                    }
+                )
+            return items, True
+
+        def collect_items(self, items):
+            return [
+                RawPost(
+                    source=self.source_id,
+                    source_post_id=it["source_post_id"],
+                    title=it["title"],
+                    post_url=it["post_url"],
+                    posted_at=it["posted_at"],
+                )
+                for it in items
+            ], True
+
+    s3, sqs = _FakeS3(), _FakeSqs()
+    common = dict(
+        settings=test_settings,
+        repo=repo,
+        s3_client=s3,
+        sqs_client=sqs,
+        bucket_name="bkt",
+        queue_url="https://sqs.ap-northeast-2.amazonaws.com/123/q",
+        collector_factory=lambda src: _FakeCollector(src["source_id"]),
+    )
+
+    # 1) dry_run=True -> S3/SQS/DB 쓰기 없이 수집 건수만 반환
+    r_dry = collector_handler({"source": "dc", "dry_run": True}, **common)
+    assert r_dry["collected"] == 22
+    assert r_dry["enqueued_batches"] == 0
+    assert r_dry["checkpoints_advanced"] == []
+    assert len(sqs.messages) == 0
+
+    # 2) 실제 실행 -> 22건을 20 + 2 2배치로 S3+SQS 적재, 기존 글 지표 갱신, 체크포인트 전진
+    r_run = collector_handler({"source": "dc"}, **common)
+    assert r_run["sources"] == ["dc_chicken"]
+    assert r_run["collected"] == 22
+    assert r_run["enqueued_batches"] == 2
+    assert r_run["metrics_refreshed"] == 1
+    assert r_run["checkpoints_advanced"] == ["dc_chicken"]
+    assert [json.loads(m["MessageBody"])["count"] for m in sqs.messages] == [20, 2]
+    assert repo.get_post("dc_chicken#100")["like_count"] == 12
+    dc_src = next(s for s in repo.list_crawl_sources() if s["source_id"] == "dc_chicken")
+    assert dc_src.get("synced_through_at") is not None
+
+    # 3) source="none" -> 비활성화(아무 소스도 실행 안 함)
+    r_none = collector_handler({"source": "none"}, **common)
+    assert r_none["sources"] == [] and r_none["collected"] == 0

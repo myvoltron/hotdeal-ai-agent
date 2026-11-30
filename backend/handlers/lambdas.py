@@ -7,13 +7,13 @@ import json
 import logging
 import os
 from typing import Any
-from uuid import uuid4
 
 from pydantic import ValidationError
 
 from backend.db import HotdealRepository
 from backend.handlers.runtime import (
     decode_event_body,
+    enqueue_ingest_batch,
     get_aws_client,
     get_header,
     get_lambda_repository,
@@ -24,7 +24,7 @@ from backend.services.briefing import run_briefing
 from backend.services.chat_agent import HotdealChatService
 from backend.services.refiner import DealRefinerService
 from backend.services.telegram_client import TelegramClient
-from shared.config import Settings, now_kst
+from shared.config import Settings
 from shared.schemas import (
     CrawlSourceConfig,
     IngestBatchRequest,
@@ -123,19 +123,13 @@ def ingest_handler(
                 logger.error("INGEST_BUCKET_NAME or INGEST_QUEUE_URL is not configured.")
                 return json_response(500, {"detail": "Ingest queue storage is not configured"})
 
-            key = f"ingest/{now_kst().strftime('%Y%m%dT%H%M%S')}_{uuid4().hex[:12]}.json"
-            s3 = s3_client or get_aws_client("s3", cfg.aws_region)
-            sqs = sqs_client or get_aws_client("sqs", cfg.aws_region)
-
-            s3.put_object(
-                Bucket=target_bucket,
-                Key=key,
-                Body=payload.model_dump_json().encode("utf-8"),
-                ContentType="application/json",
-            )
-            sqs.send_message(
-                QueueUrl=target_queue,
-                MessageBody=json.dumps({"bucket": target_bucket, "key": key, "count": len(queued_ids)}),
+            key = enqueue_ingest_batch(
+                payload,
+                bucket=target_bucket,
+                queue_url=target_queue,
+                region=cfg.aws_region,
+                s3_client=s3_client,
+                sqs_client=sqs_client,
             )
             logger.info("Enqueued %d post(s) via s3://%s/%s", len(queued_ids), target_bucket, key)
 
