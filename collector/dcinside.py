@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
+from typing import Any
 
 from bs4 import BeautifulSoup
 
@@ -12,6 +13,7 @@ from collector.base import (
     BaseCollector,
     extract_action_urls,
     extract_html_media,
+    parse_iso_kst,
 )
 from shared.config import KST, now_kst, now_kst_iso
 from shared.schemas import RawPost
@@ -121,6 +123,8 @@ class DCInsideCollector(BaseCollector):
             items.append(
                 {
                     "post_no": num_text,
+                    "source_post_id": num_text,
+                    "post_id": f"{self.source_name}#{num_text}",
                     "title": title,
                     "author": author,
                     "author_id": author_id,
@@ -183,12 +187,24 @@ class DCInsideCollector(BaseCollector):
             logger.debug("DCInside comment fetch failed (#%s): %s", post_no, exc)
             return []
 
-    def collect(self, pages: int = 2, limit: int | None = None) -> list[RawPost]:
-        logger.info("Collecting DCInside [%s] latest %d page(s)...", self.gallery_id, pages)
+    def scan_list(
+        self,
+        *,
+        stop_before: datetime | None = None,
+        max_pages: int = 20,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """최신 목록 페이지를 stop_before 또는 max_pages까지 스캔합니다."""
+        logger.info(
+            "Scanning DCInside [%s] list (max_pages=%d, stop_before=%s)...",
+            self.gallery_id,
+            max_pages,
+            stop_before.isoformat(timespec="seconds") if stop_before else "none",
+        )
         seen_nos: set[str] = set()
-        list_items: list[dict] = []
+        list_items: list[dict[str, Any]] = []
+        reached_boundary = stop_before is None
 
-        for page in range(1, pages + 1):
+        for page in range(1, max_pages + 1):
             try:
                 resp = self.session.get(
                     self._board_url("lists", f"page={page}"),
@@ -198,60 +214,70 @@ class DCInsideCollector(BaseCollector):
                 resp.raise_for_status()
             except Exception as exc:
                 logger.error("Failed to fetch DCInside list page %d: %s", page, exc)
+                reached_boundary = False
                 break
 
-            for item in self.parse_list_html(resp.text):
+            parsed = self.parse_list_html(resp.text)
+            if not parsed:
+                reached_boundary = True
+                break
+
+            page_has_recent = False
+            for item in parsed:
+                item_dt = parse_iso_kst(item.get("posted_at"))
+                if stop_before is not None and item_dt is not None and item_dt < stop_before:
+                    continue
+                page_has_recent = True
                 if item["post_no"] not in seen_nos:
                     seen_nos.add(item["post_no"])
                     list_items.append(item)
 
-            if page < pages:
-                self.delay(1.0, 2.5)
+            if stop_before is not None and not page_has_recent:
+                reached_boundary = True
+                break
 
-        if limit is not None:
-            list_items = list_items[:limit]
+            if page < max_pages:
+                self.delay(0.8, 1.8)
 
-        posts: list[RawPost] = []
+        logger.info(
+            "Scanned %d list item(s) from DCInside [%s] (reached_boundary=%s)",
+            len(list_items),
+            self.gallery_id,
+            reached_boundary,
+        )
+        return list_items, reached_boundary
+
+    def fetch_post_detail(self, item: dict[str, Any]) -> RawPost | None:
+        post_no, post_url = str(item["post_no"]), str(item["post_url"])
         list_referer = self._board_url("lists", "page=1")
-        for idx, item in enumerate(list_items, start=1):
-            post_no, post_url = item["post_no"], item["post_url"]
-            content, image_urls, action_urls, comments = "", [], [], []
 
-            try:
-                resp = self.session.get(post_url, headers={"Referer": list_referer}, timeout=15)
-                if resp.status_code == 200:
-                    content, image_urls, action_urls, esno = self.parse_detail_html(resp.text)
-                    comments = self._fetch_comments(post_no, esno, post_url)
-                    action_urls = extract_action_urls(
-                        action_urls,
-                        comments,
-                        ignored_host_pattern=_IGNORED_ACTION_HOST_PATTERN,
-                    )
-            except Exception as exc:
-                logger.warning("Failed to fetch DCInside detail #%s: %s", post_no, exc)
+        resp = self.session.get(post_url, headers={"Referer": list_referer}, timeout=15)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
 
-            encoded_images = self.download_and_encode_images(image_urls, referer=post_url, max_images=self.max_images)
-            posts.append(
-                RawPost(
-                    source=self.source_name,
-                    source_post_id=post_no,
-                    title=item["title"],
-                    content=content,
-                    comments=comments,
-                    image_urls=image_urls,
-                    action_urls=action_urls,
-                    images=encoded_images,
-                    post_url=post_url,
-                    posted_at=item["posted_at"],
-                    author=item["author"],
-                    author_id=item.get("author_id", ""),
-                    like_count=item["like_count"],
-                    view_count=item["view_count"],
-                    comment_count=item["comment_count"],
-                )
-            )
-            if idx < len(list_items):
-                self.delay(1.0, 2.5)
-
-        logger.info("Collected %d post(s) from DCInside [%s]", len(posts), self.gallery_id)
-        return posts
+        content, image_urls, action_urls, esno = self.parse_detail_html(resp.text)
+        comments = self._fetch_comments(post_no, esno, post_url)
+        action_urls = extract_action_urls(
+            action_urls,
+            comments,
+            ignored_host_pattern=_IGNORED_ACTION_HOST_PATTERN,
+        )
+        encoded_images = self.download_and_encode_images(image_urls, referer=post_url, max_images=self.max_images)
+        return RawPost(
+            source=self.source_name,
+            source_post_id=post_no,
+            title=item["title"],
+            content=content,
+            comments=comments,
+            image_urls=image_urls,
+            action_urls=action_urls,
+            images=encoded_images,
+            post_url=post_url,
+            posted_at=item["posted_at"],
+            author=item["author"],
+            author_id=item.get("author_id", ""),
+            like_count=item["like_count"],
+            view_count=item["view_count"],
+            comment_count=item["comment_count"],
+        )

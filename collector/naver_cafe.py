@@ -14,6 +14,7 @@ from collector.base import (
     BaseCollector,
     extract_action_urls,
     extract_html_media,
+    parse_iso_kst,
 )
 from shared.config import KST, now_kst_iso
 from shared.schemas import RawPost
@@ -51,7 +52,7 @@ class NaverCafeCollector(BaseCollector):
         self,
         club_id: str = "30786704",
         menu_ids: Sequence[str] | str = ("21", "75", "9", "31", "33", "20"),
-        per_page: int = 15,
+        per_page: int = 30,
         max_comments: int = 10,
         max_images: int = 3,
         source_id: str | None = None,
@@ -141,6 +142,8 @@ class NaverCafeCollector(BaseCollector):
             results.append(
                 {
                     "article_id": article_id,
+                    "source_post_id": article_id,
+                    "post_id": f"{self.source_name}#{article_id}",
                     "menu_id": menu_id,
                     "title": title,
                     "author": author,
@@ -224,71 +227,94 @@ class NaverCafeCollector(BaseCollector):
         action_urls = extract_action_urls(action_urls, comments, ignored_host_pattern=_IGNORED_ACTION_HOST_PATTERN)
         return content, image_urls, action_urls, comments, comment_count
 
-    def collect(self, pages: int = 1, limit: int | None = None) -> list[RawPost]:
+    def scan_list(
+        self,
+        *,
+        stop_before: datetime | None = None,
+        max_pages: int = 10,
+    ) -> tuple[list[dict[str, Any]], bool]:
         if not self.club_id or not self.menu_ids:
             raise ValueError("Naver Cafe config requires club_id and menu_ids.")
 
         logger.info(
-            "Collecting Naver Cafe [club=%s, menus=%s] latest %d page(s) per menu...",
+            "Scanning Naver Cafe [club=%s, menus=%s] (max_pages=%d, stop_before=%s)...",
             self.club_id,
             ",".join(self.menu_ids),
-            pages,
+            max_pages,
+            stop_before.isoformat(timespec="seconds") if stop_before else "none",
         )
         seen_ids: set[str] = set()
         list_items: list[dict[str, Any]] = []
+        all_menus_reached = True
 
         for menu_id in self.menu_ids:
-            for page in range(1, pages + 1):
+            menu_reached = stop_before is None
+            for page in range(1, max_pages + 1):
                 try:
                     page_items = self._fetch_list_page(menu_id=menu_id, page=page)
                 except Exception as exc:
                     logger.error("Failed to fetch Naver Cafe menu=%s page=%d: %s", menu_id, page, exc)
+                    menu_reached = False
                     break
 
+                if not page_items:
+                    menu_reached = True
+                    break
+
+                page_has_recent = False
                 for item in page_items:
+                    item_dt = parse_iso_kst(item.get("posted_at"))
+                    if stop_before is not None and item_dt is not None and item_dt < stop_before:
+                        continue
+                    page_has_recent = True
                     if item["article_id"] not in seen_ids:
                         seen_ids.add(item["article_id"])
                         list_items.append(item)
 
-                if page < pages:
-                    self.delay(0.8, 1.8)
-            self.delay(0.5, 1.2)
+                if stop_before is not None and not page_has_recent:
+                    menu_reached = True
+                    break
 
-        if limit is not None:
-            list_items = list_items[:limit]
+                if page < max_pages:
+                    self.delay(0.5, 1.2)
 
-        posts: list[RawPost] = []
-        for idx, item in enumerate(list_items, start=1):
-            detail = self._fetch_detail_and_comments(article_id=item["article_id"], menu_id=item["menu_id"])
-            if detail is None:
-                continue
-            content, image_urls, action_urls, comments, detail_comment_count = detail
-            if not image_urls and item.get("represent_image"):
-                image_urls = [item["represent_image"]]
+            if not menu_reached:
+                all_menus_reached = False
+            self.delay(0.3, 0.8)
 
-            post_url = item["post_url"]
-            encoded_images = self.download_and_encode_images(image_urls, referer=post_url, max_images=self.max_images)
-            posts.append(
-                RawPost(
-                    source=self.source_name,
-                    source_post_id=item["article_id"],
-                    title=item["title"],
-                    content=content,
-                    comments=comments,
-                    image_urls=image_urls,
-                    action_urls=action_urls,
-                    images=encoded_images,
-                    post_url=post_url,
-                    posted_at=item["posted_at"],
-                    author=item["author"],
-                    author_id=item.get("author_id", ""),
-                    like_count=item["like_count"],
-                    view_count=item["view_count"],
-                    comment_count=max(item["comment_count"], detail_comment_count),
-                )
-            )
-            if idx < len(list_items):
-                self.delay(0.8, 2.0)
+        list_items.sort(key=lambda x: str(x.get("posted_at") or ""), reverse=True)
+        logger.info(
+            "Scanned %d list item(s) from Naver Cafe [club=%s] (reached_boundary=%s)",
+            len(list_items),
+            self.club_id,
+            all_menus_reached,
+        )
+        return list_items, all_menus_reached
 
-        logger.info("Collected %d post(s) from Naver Cafe [club=%s]", len(posts), self.club_id)
-        return posts
+    def fetch_post_detail(self, item: dict[str, Any]) -> RawPost | None:
+        detail = self._fetch_detail_and_comments(article_id=item["article_id"], menu_id=item["menu_id"])
+        if detail is None:
+            return None
+        content, image_urls, action_urls, comments, detail_comment_count = detail
+        if not image_urls and item.get("represent_image"):
+            image_urls = [item["represent_image"]]
+
+        post_url = item["post_url"]
+        encoded_images = self.download_and_encode_images(image_urls, referer=post_url, max_images=self.max_images)
+        return RawPost(
+            source=self.source_name,
+            source_post_id=item["article_id"],
+            title=item["title"],
+            content=content,
+            comments=comments,
+            image_urls=image_urls,
+            action_urls=action_urls,
+            images=encoded_images,
+            post_url=post_url,
+            posted_at=item["posted_at"],
+            author=item["author"],
+            author_id=item.get("author_id", ""),
+            like_count=item["like_count"],
+            view_count=item["view_count"],
+            comment_count=max(item["comment_count"], detail_comment_count),
+        )

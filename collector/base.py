@@ -10,16 +10,29 @@ import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from curl_cffi import requests as cffi_requests
 from PIL import Image
 
+from shared.config import KST
 from shared.schemas import EncodedImage, RawPost
 
 logger = logging.getLogger(__name__)
 
 _URL_IN_TEXT_PATTERN = re.compile(r"https?://[^\s<>\"'()]+")
+
+
+def parse_iso_kst(iso_str: str | None) -> datetime | None:
+    """ISO-8601 문자열을 KST aware datetime으로 변환합니다."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        return dt.replace(tzinfo=KST) if dt.tzinfo is None else dt.astimezone(KST)
+    except ValueError:
+        return None
 
 
 def extract_action_urls(
@@ -146,5 +159,49 @@ class BaseCollector(ABC):
         return encoded_images
 
     @abstractmethod
+    def scan_list(
+        self,
+        *,
+        stop_before: datetime | None = None,
+        max_pages: int = 20,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """목록 페이지만 빠르게 스캔해 (게시글 메타 목록, stop_before 경계 도달 여부)를 반환합니다."""
+
+    @abstractmethod
+    def fetch_post_detail(self, item: dict[str, Any]) -> RawPost | None:
+        """단일 목록 항목의 상세 본문·댓글·이미지를 수집해 RawPost로 반환합니다 (접근 불가/삭제 시 None)."""
+
+    def collect_items(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        delay_range: tuple[float, float] = (0.8, 2.0),
+    ) -> tuple[list[RawPost], bool]:
+        """선별된 목록 항목들만 상세 수집하고 (수집 결과, 전건 오류 없이 완료 여부)를 반환합니다."""
+        posts: list[RawPost] = []
+        all_ok = True
+        total = len(items)
+        for idx, item in enumerate(items, start=1):
+            try:
+                post = self.fetch_post_detail(item)
+                if post is not None:
+                    posts.append(post)
+            except Exception as exc:
+                all_ok = False
+                logger.warning(
+                    "Failed to fetch detail for %s#%s: %s",
+                    self.source_name,
+                    item.get("source_post_id"),
+                    exc,
+                )
+            if idx < total:
+                self.delay(*delay_range)
+        return posts, all_ok
+
     def collect(self, pages: int = 2, limit: int | None = None) -> list[RawPost]:
         """최신 N페이지 게시글을 수집해 공통 RawPost 리스트로 반환합니다."""
+        list_items, _ = self.scan_list(stop_before=None, max_pages=pages)
+        if limit is not None:
+            list_items = list_items[:limit]
+        posts, _ = self.collect_items(list_items)
+        return posts

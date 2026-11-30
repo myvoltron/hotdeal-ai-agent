@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 
 from collector.dcinside import DCInsideCollector
 from collector.naver_cafe import NaverCafeCollector
-from collector.sync_deals import DEFAULT_INGEST_BATCH_SIZE, IngestApiClient, collect_sources
-from shared.config import get_settings
+from collector.sync_deals import (
+    DEFAULT_INGEST_BATCH_SIZE,
+    IngestApiClient,
+    compute_sync_window,
+    sync_sources,
+)
+from shared.config import KST, get_settings
 from shared.schemas import RawPost
 
 
@@ -141,7 +147,7 @@ def test_naver_cafe_v1_list_detail_and_comments():
     assert len(public._extract_comments_from_payload(sample_comments, max_items=10)) == 10
 
 
-def test_collect_sources_runs_in_parallel_and_isolates_errors():
+def test_sync_sources_runs_in_parallel_and_isolates_errors():
     barrier = threading.Barrier(2, timeout=2.0)
 
     class _FakeCollector:
@@ -149,37 +155,178 @@ def test_collect_sources_runs_in_parallel_and_isolates_errors():
             self.source_id = source_id
             self.should_fail = should_fail
 
-        def collect(self, pages: int = 1, limit: int | None = None) -> list[RawPost]:
+        def scan_list(self, *, stop_before=None, max_pages: int = 20):
             # 두 소스가 실제로 동시에 실행되지 않으면 Barrier에서 BrokenBarrierError 발생
             barrier.wait()
             if self.should_fail:
                 raise RuntimeError("boom")
             return [
+                {
+                    "source_post_id": "1",
+                    "post_id": f"{self.source_id}#1",
+                    "title": f"{self.source_id} 딜",
+                    "post_url": f"https://example.com/{self.source_id}/1",
+                    "posted_at": "2026-11-30T12:00:00+09:00",
+                    "like_count": 1,
+                    "view_count": 10,
+                    "comment_count": 0,
+                }
+            ], True
+
+        def collect_items(self, items):
+            return [
                 RawPost(
                     source=self.source_id,
-                    source_post_id="1",
-                    title=f"{self.source_id} 딜",
-                    post_url=f"https://example.com/{self.source_id}/1",
-                    posted_at="2026-11-28T12:00:00+09:00",
+                    source_post_id=it["source_post_id"],
+                    title=it["title"],
+                    post_url=it["post_url"],
+                    posted_at=it["posted_at"],
                 )
-            ]
+                for it in items
+            ], True
 
     sources = [
-        {"source_id": "dc_chicken", "pages": 1},
-        {"source_id": "naver_cafe", "pages": 1},
+        {"source_id": "dc_chicken", "max_pages": 5},
+        {"source_id": "naver_cafe", "max_pages": 5},
     ]
+    now = datetime(2026, 11, 30, 12, 10, tzinfo=KST)
 
-    # 1) 정상 병렬 수집
-    posts = collect_sources(sources, collector_factory=lambda s: _FakeCollector(s["source_id"]))
-    assert [p.source for p in posts] == ["dc_chicken", "naver_cafe"]
+    # 1) 정상 병렬 수집 + 체크포인트 전진
+    results = sync_sources(sources, now=now, collector_factory=lambda s: _FakeCollector(s["source_id"]))
+    assert [r.source_id for r in results] == ["dc_chicken", "naver_cafe"]
+    assert [p.source for r in results for p in r.posts] == ["dc_chicken", "naver_cafe"]
+    assert all(r.next_checkpoint == "2026-11-30T12:10:00+09:00" for r in results)
 
-    # 2) 한쪽 소스 실패 시 다른 소스 결과는 정상 반환
+    # 2) 한쪽 소스 실패 시 다른 소스 결과는 정상 반환 & 실패 소스는 체크포인트 미전진
     barrier.reset()
-    posts_partial = collect_sources(
+    partial = sync_sources(
         sources,
+        now=now,
         collector_factory=lambda s: _FakeCollector(s["source_id"], should_fail=(s["source_id"] == "dc_chicken")),
     )
-    assert [p.source for p in posts_partial] == ["naver_cafe"]
+    assert [p.source for r in partial for p in r.posts] == ["naver_cafe"]
+    assert partial[0].next_checkpoint is None
+    assert partial[1].next_checkpoint == "2026-11-30T12:10:00+09:00"
+
+
+def test_lookback_gap_free_backfill_and_metric_refresh():
+    """7일 중단 후 새 글 유입 + 구멍 백필 + 기존 글 0원 지표 갱신 + 체크포인트 전진 시나리오."""
+    source_cfg = {
+        "source_id": "dc_chicken",
+        "max_pages": 20,
+        "refresh_hours": 6,
+        "max_lookback_hours": 168,
+        "max_details_per_run": 2,
+        "synced_through_at": "2026-11-23T12:00:00+09:00",
+    }
+    db_posts: dict[str, dict[str, int]] = {}
+    board_items = [
+        {
+            "source_post_id": str(i),
+            "post_id": f"dc_chicken#{i}",
+            "title": f"딜 {i}",
+            "post_url": f"https://example.com/{i}",
+            "posted_at": f"2026-11-{24 + (i - 101)}T12:00:00+09:00",
+            "like_count": 1,
+            "view_count": 10,
+            "comment_count": 0,
+        }
+        for i in (105, 104, 103, 102, 101)
+    ]
+
+    class _BoardCollector:
+        def __init__(self) -> None:
+            self.detail_calls: list[str] = []
+
+        def scan_list(self, *, stop_before=None, max_pages: int = 20):
+            return list(board_items), True
+
+        def collect_items(self, items):
+            self.detail_calls.extend(it["post_id"] for it in items)
+            posts = [
+                RawPost(
+                    source="dc_chicken",
+                    source_post_id=it["source_post_id"],
+                    title=it["title"],
+                    post_url=it["post_url"],
+                    posted_at=it["posted_at"],
+                    like_count=it["like_count"],
+                    view_count=it["view_count"],
+                    comment_count=it["comment_count"],
+                )
+                for it in items
+            ]
+            return posts, True
+
+    def lookup(ids):
+        return {pid: db_posts[pid] for pid in ids if pid in db_posts}
+
+    def save_to_db(res):
+        for p in res.posts:
+            db_posts[p.post_id] = {
+                "like_count": p.like_count,
+                "view_count": p.view_count,
+                "comment_count": p.comment_count,
+            }
+        for u in res.metric_updates:
+            db_posts[u.post_id] = {
+                "like_count": u.like_count,
+                "view_count": u.view_count,
+                "comment_count": u.comment_count,
+            }
+        if res.next_checkpoint:
+            source_cfg["synced_through_at"] = res.next_checkpoint
+
+    # 1회차 (11/30 12:00): 미수집 5건 중 최신 2건(#105, #104)만 먼저 수집 -> 체크포인트 유지!
+    t1 = datetime(2026, 11, 30, 12, 0, tzinfo=KST)
+    stop1, _ = compute_sync_window(source_cfg, t1)
+    assert stop1 == datetime(2026, 11, 23, 12, 0, tzinfo=KST)  # max_lookback 7일 상한 적용
+
+    c1 = _BoardCollector()
+    r1 = sync_sources([source_cfg], now=t1, status_lookup=lookup, collector_factory=lambda _: c1)[0]
+    assert [p.source_post_id for p in r1.posts] == ["105", "104"]
+    assert r1.next_checkpoint is None
+    save_to_db(r1)
+
+    # 2회차 (11/30 12:10): 새 글 #106 추가 + #105가 6시간 이내이면서 좋아요 증가(1 -> 15)
+    board_items[0]["posted_at"] = "2026-11-30T11:30:00+09:00"
+    board_items[0]["like_count"] = 15
+    board_items.insert(
+        0,
+        {
+            "source_post_id": "106",
+            "post_id": "dc_chicken#106",
+            "title": "신규 딜 106",
+            "post_url": "https://example.com/106",
+            "posted_at": "2026-11-30T12:05:00+09:00",
+            "like_count": 2,
+            "view_count": 20,
+            "comment_count": 0,
+        },
+    )
+    t2 = datetime(2026, 11, 30, 12, 10, tzinfo=KST)
+    c2 = _BoardCollector()
+    r2 = sync_sources([source_cfg], now=t2, status_lookup=lookup, collector_factory=lambda _: c2)[0]
+    # 새 글 #106 + 구멍 #103 수집, 이미 긁은 #105/#104는 상세 재요청 0회 + #105만 지표 갱신!
+    assert [p.source_post_id for p in r2.posts] == ["106", "103"]
+    assert c2.detail_calls == ["dc_chicken#106", "dc_chicken#103"]
+    assert [(u.post_id, u.like_count) for u in r2.metric_updates] == [("dc_chicken#105", 15)]
+    assert r2.next_checkpoint is None
+    save_to_db(r2)
+
+    # 3회차 (11/30 12:20): 남은 구멍 #102, #101 전량 수집 -> 미수집 0건 -> 체크포인트 전진!
+    t3 = datetime(2026, 11, 30, 12, 20, tzinfo=KST)
+    c3 = _BoardCollector()
+    r3 = sync_sources([source_cfg], now=t3, status_lookup=lookup, collector_factory=lambda _: c3)[0]
+    assert [p.source_post_id for p in r3.posts] == ["102", "101"]
+    assert r3.next_checkpoint == "2026-11-30T12:20:00+09:00"
+    save_to_db(r3)
+    assert set(db_posts) == {f"dc_chicken#{i}" for i in range(101, 107)}
+
+    # 4회차 (11/30 12:30): 체크포인트 전진 완료 -> 평상시 6시간 창으로 자동 복귀!
+    t4 = datetime(2026, 11, 30, 12, 30, tzinfo=KST)
+    stop4, refresh4 = compute_sync_window(source_cfg, t4)
+    assert stop4 == refresh4 == datetime(2026, 11, 30, 6, 30, tzinfo=KST)
 
 
 def test_ingest_api_client_send_posts_default_batch_chunking(monkeypatch: pytest.MonkeyPatch):
