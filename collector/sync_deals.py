@@ -167,9 +167,9 @@ def main() -> None:
             sources = api.fetch_enabled_sources(fallback_defaults=args.dry_run)
         except Exception as exc:
             logger.error(
-                "백엔드 서버(%s)에서 수집 소스(GET /sources)를 가져오지 못했습니다. "
-                "먼저 `uv run python -m backend.api_server`를 실행해 주세요. (%s)",
-                api.base_url,
+                "AWS 백엔드(%s)에서 수집 소스(GET /sources)를 가져오지 못했습니다. "
+                ".env의 INGEST_API_URL / INGEST_API_KEY 설정을 확인해 주세요. (%s)",
+                api.base_url or "(INGEST_API_URL 미설정)",
                 exc,
             )
             sys.exit(1)

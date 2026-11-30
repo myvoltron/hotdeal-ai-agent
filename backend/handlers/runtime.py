@@ -76,9 +76,8 @@ def load_ssm_secrets(*, ssm_client: Any | None = None, force: bool = False) -> N
 
 
 def get_runtime_settings() -> Settings:
-    """로깅 보정 및 SSM 비밀키 로드 후 Settings 싱글톤을 반환합니다."""
+    """로깅 초기화 및 SSM 비밀키 로드 후 Settings 싱글톤을 반환합니다."""
     configure_logging(logging.INFO)
-    logging.getLogger().setLevel(logging.INFO)
     load_ssm_secrets()
     return get_settings()
 

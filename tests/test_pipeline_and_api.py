@@ -7,14 +7,13 @@ from dataclasses import replace
 from datetime import datetime
 
 import pytest
-from fastapi.testclient import TestClient
 from google.genai import types
 
-from backend.api_server import create_app
 from backend.db import HotdealRepository
 from backend.db.client import get_dynamodb_resource
 from backend.services.briefing import run_briefing, run_threshold_briefing
 from backend.services.chat_agent import HotdealChatService
+from backend.services.gemini_client import GeminiClient
 from backend.services.refiner import DealRefinerService
 from shared.config import KST, Settings, now_kst_iso
 from shared.schemas import (
@@ -399,36 +398,7 @@ def test_threshold_briefing(
     assert res_slot == {"expired": 0, "briefed_deals": 0, "sent": 0}
 
 
-def test_ingest_and_sources_api(repo: HotdealRepository, telegram: FakeTelegram, test_settings: Settings):
-    fake_ai = FakeGenAIClient()
-    refiner = DealRefinerService(repo=repo, telegram=telegram, settings=test_settings, genai_client=fake_ai)
-    app = create_app(settings=test_settings, repo=repo, refiner=refiner, init_db=False)
-
-    with TestClient(app) as client:
-        assert client.get("/sources", headers={"X-API-Key": "wrong"}).status_code == 401
-        r_src = client.get("/sources", headers={"X-API-Key": "test-key"})
-        assert r_src.status_code == 200
-        assert {s["source_id"] for s in r_src.json()} == {"dc_chicken", "naver_cafe"}
-
-        assert client.post("/ingest", json={"posts": []}, headers={"X-API-Key": "wrong"}).status_code == 401
-        payload = {
-            "posts": [
-                {
-                    "source": "dc_chicken",
-                    "source_post_id": "555",
-                    "title": "단순 잡담글입니다",
-                    "content": "아무 내용 없음",
-                    "post_url": "https://example.com/555",
-                    "posted_at": "2026-11-27T12:00:00+09:00",
-                }
-            ]
-        }
-        r_ok = client.post("/ingest", json=payload, headers={"X-API-Key": "test-key"})
-        assert r_ok.status_code == 202
-        assert r_ok.json() == {"accepted": 1, "queued_ids": ["dc_chicken#555"]}
-
-
-def test_get_dynamodb_resource_uses_default_chain_on_aws_and_explicit_keys_locally(
+def test_get_dynamodb_resource_uses_aws_default_credential_chain(
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -440,22 +410,11 @@ def test_get_dynamodb_resource_uses_default_chain_on_aws_and_explicit_keys_local
 
     monkeypatch.setattr("backend.db.client.boto3.resource", fake_resource)
 
-    aws_cfg = replace(
-        test_settings,
-        dynamodb_endpoint=None,
-        aws_access_key_id="ASIA_TEMP_KEY",
-        aws_secret_access_key="TEMP_SECRET",
-    )
-    get_dynamodb_resource(aws_cfg)
-    assert captured[-1] == {"service": "dynamodb", "region_name": "ap-northeast-2"}
+    get_dynamodb_resource(test_settings)
+    assert captured == [{"service": "dynamodb", "region_name": "ap-northeast-2"}]
 
-    local_cfg = replace(
-        test_settings,
-        dynamodb_endpoint="http://localhost:8000",
-        aws_access_key_id="local",
-        aws_secret_access_key="local",
-    )
-    get_dynamodb_resource(local_cfg)
-    assert captured[-1]["endpoint_url"] == "http://localhost:8000"
-    assert captured[-1]["aws_access_key_id"] == "local"
-    assert captured[-1]["aws_secret_access_key"] == "local"
+
+def test_gemini_client_forces_v1beta_api_version(test_settings: Settings):
+    cfg = replace(test_settings, google_api_key="dummy-key")
+    client = GeminiClient(settings=cfg)._get_client()
+    assert client._api_client._http_options.api_version == "v1beta"

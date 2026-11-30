@@ -46,9 +46,6 @@ def test_settings() -> Settings:
     return replace(
         get_settings(),
         aws_region="ap-northeast-2",
-        aws_access_key_id="testing",
-        aws_secret_access_key="testing",
-        dynamodb_endpoint=None,
         ingest_api_key="test-key",
         telegram_chat_id=100,
     )

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import boto3
-from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from shared.config import Settings, get_settings
@@ -57,24 +56,9 @@ class _TableSpec:
 
 
 def get_dynamodb_resource(settings: Settings | None = None) -> Any:
-    """로컬 Docker DynamoDB 또는 AWS DynamoDB 리소스를 반환합니다.
-
-    DYNAMODB_ENDPOINT 환경변수가 비어 있으면 실제 AWS DynamoDB에 연결되며,
-    IAM Role · STS(AWS_SESSION_TOKEN 포함) · 프로필 등 boto3 기본 자격증명 체인을 사용합니다.
-    """
+    """AWS DynamoDB 리소스를 반환합니다 (IAM Role · STS · 로컬 AWS 프로필 기본 자격증명 체인 사용)."""
     cfg = settings or get_settings()
-    kwargs: dict[str, Any] = {"region_name": cfg.aws_region}
-    if cfg.dynamodb_endpoint:
-        kwargs["endpoint_url"] = cfg.dynamodb_endpoint
-        kwargs["config"] = Config(
-            connect_timeout=5,
-            read_timeout=10,
-            retries={"max_attempts": 2},
-        )
-        if cfg.aws_access_key_id and cfg.aws_secret_access_key:
-            kwargs["aws_access_key_id"] = cfg.aws_access_key_id
-            kwargs["aws_secret_access_key"] = cfg.aws_secret_access_key
-    return boto3.resource("dynamodb", **kwargs)
+    return boto3.resource("dynamodb", region_name=cfg.aws_region)
 
 
 def _create_table_if_missing(dynamodb: Any, spec: _TableSpec) -> None:

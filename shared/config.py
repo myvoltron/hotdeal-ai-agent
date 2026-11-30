@@ -1,4 +1,4 @@
-"""환경변수 기반 애플리케이션 설정 (비밀키 + 최소 런타임 오버라이드) 및 공통 시각/로깅 유틸."""
+"""환경변수 기반 애플리케이션 설정(AWS 서버리스 · 로컬 Edge 수집기 공용) 및 시각/로깅 유틸."""
 
 from __future__ import annotations
 
@@ -24,12 +24,13 @@ def now_kst_iso() -> str:
 
 
 def configure_logging(level: int = logging.INFO) -> None:
-    """모든 진입점(API 서버, 봇, 수집기, CLI)에서 공용으로 사용하는 로깅 포맷을 설정합니다."""
+    """Lambda · 수집기 · CLI 공용 로깅 포맷 및 레벨을 설정합니다."""
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    logging.getLogger().setLevel(level)
 
 
 def _env_str(name: str, default: str = "") -> str:
@@ -54,19 +55,14 @@ def _env_int(name: str, default: int) -> int:
 class Settings:
     # AWS / DynamoDB
     aws_region: str
-    aws_access_key_id: str | None
-    aws_secret_access_key: str | None
-    dynamodb_endpoint: str | None
     posts_table: str
     deals_table: str
     filter_rules_table: str
     crawl_sources_table: str
 
-    # Ingest API
+    # Ingest API (로컬 Edge 수집기 <-> AWS API Gateway)
     ingest_api_url: str
     ingest_api_key: str
-    api_host: str
-    api_port: int
 
     # Gemini
     google_api_key: str
@@ -77,8 +73,7 @@ class Settings:
     telegram_bot_token: str
     telegram_chat_id: int | None
 
-    # Briefing (임계치 + 09/12/17시 정기 슬롯)
-    briefing_cron: str
+    # Briefing (임계치)
     briefing_threshold: int
 
 
@@ -87,28 +82,21 @@ def get_settings() -> Settings:
     """환경변수를 읽어 Settings 싱글톤을 반환합니다."""
     load_dotenv()
 
-    endpoint = _env_str("DYNAMODB_ENDPOINT", "http://localhost:8000") or None
     chat_id_raw = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_ADMIN_CHAT_ID")
     gemini_model = _env_str("GEMINI_MODEL", "gemini-2.5-flash-lite")
 
     return Settings(
         aws_region=_env_str("AWS_REGION", "ap-northeast-2"),
-        aws_access_key_id=_env_str("AWS_ACCESS_KEY_ID", "local" if endpoint else "") or None,
-        aws_secret_access_key=_env_str("AWS_SECRET_ACCESS_KEY", "local" if endpoint else "") or None,
-        dynamodb_endpoint=endpoint,
         posts_table=_env_str("POSTS_TABLE", "posts"),
         deals_table=_env_str("DEALS_TABLE", "deals"),
         filter_rules_table=_env_str("FILTER_RULES_TABLE", "filter_rules"),
         crawl_sources_table=_env_str("CRAWL_SOURCES_TABLE", "crawl_sources"),
-        ingest_api_url=_env_str("INGEST_API_URL", "http://localhost:8080/ingest"),
-        ingest_api_key=_env_str("INGEST_API_KEY", "local-dev-secret-key"),
-        api_host=_env_str("API_HOST", "0.0.0.0"),
-        api_port=_env_int("API_PORT", 8080),
+        ingest_api_url=_env_str("INGEST_API_URL"),
+        ingest_api_key=_env_str("INGEST_API_KEY"),
         google_api_key=_env_str("GOOGLE_API_KEY"),
         gemini_model=gemini_model,
         gemini_chat_model=_env_str("GEMINI_CHAT_MODEL") or gemini_model,
         telegram_bot_token=_env_str("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id=_parse_optional_int(chat_id_raw),
-        briefing_cron=_env_str("BRIEFING_CRON", "0 9,12,17 * * *"),
         briefing_threshold=_env_int("BRIEFING_THRESHOLD", 5),
     )

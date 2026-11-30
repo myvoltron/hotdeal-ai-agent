@@ -24,7 +24,6 @@ Globals:
     Timeout: 30
     Environment:
       Variables:
-        DYNAMODB_ENDPOINT: ""
         POSTS_TABLE: !Ref PostsTable
         DEALS_TABLE: !Ref DealsTable
         FILTER_RULES_TABLE: !Ref FilterRulesTable
