@@ -169,8 +169,12 @@ Resources:
           INGEST_QUEUE_URL: !Ref IngestQueue
       Policies:
         - !Ref SsmSecretsReadPolicy
-        - DynamoDBReadPolicy:
+        - DynamoDBCrudPolicy:
             TableName: !Ref CrawlSourcesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PostsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DealsTable
         - S3WritePolicy:
             BucketName: !Ref IngestPayloadBucket
         - SQSSendMessagePolicy:
@@ -188,6 +192,24 @@ Resources:
             ApiId: !Ref HotdealHttpApi
             Path: /sources
             Method: GET
+        SourceCheckpoint:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HotdealHttpApi
+            Path: /sources/checkpoint
+            Method: POST
+        PostsStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HotdealHttpApi
+            Path: /posts/status
+            Method: POST
+        PostsMetrics:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HotdealHttpApi
+            Path: /posts/metrics
+            Method: POST
         Ingest:
           Type: HttpApi
           Properties:

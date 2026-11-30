@@ -15,7 +15,7 @@ from backend.handlers.runtime import load_ssm_secrets, reset_runtime_cache
 from backend.services.chat_agent import HotdealChatService
 from backend.services.refiner import DealRefinerService
 from shared.config import Settings, get_settings, now_kst_iso
-from shared.schemas import DealRecord, IngestBatchRequest, RawPost, RefinedPostResult
+from shared.schemas import DealRecord, IngestBatchRequest, PostRecord, RawPost, RefinedPostResult
 from tests.conftest import FakeGenAIClient, FakeTelegram
 
 
@@ -133,6 +133,93 @@ def test_ingest_lambda_health_sources_and_claim_check(repo: HotdealRepository, t
         **kw,
     )
     assert r_bad["statusCode"] == 422
+
+
+def test_ingest_lambda_posts_status_metrics_and_checkpoint(repo: HotdealRepository, test_settings: Settings):
+    now_iso = now_kst_iso()
+    raw = RawPost(
+        source="dc_chicken",
+        source_post_id="501",
+        title="BHC 5000원 할인",
+        comments=["기존 댓글 유지 테스트"],
+        post_url="https://example.com/501",
+        posted_at=now_iso,
+        like_count=3,
+        view_count=50,
+        comment_count=1,
+    )
+    repo.upsert_post(PostRecord.from_raw_post(raw, now_iso=now_iso, is_deal=True, deal_id="dc_chicken#501"))
+    repo.save_deal(
+        DealRecord(
+            deal_id="dc_chicken#501",
+            status="ACTIVE",
+            brand_product="BHC 5000원 할인",
+            max_like_count=3,
+            max_view_count=50,
+            max_comment_count=1,
+            posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/501",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+    )
+
+    headers = {"X-API-Key": "test-key"}
+    kw = dict(settings=test_settings, repo=repo)
+
+    # 1) POST /posts/status -> 기존 글만 반환, 없는 글은 생략
+    r_status = ingest_handler(
+        _http_event(
+            "POST",
+            "/posts/status",
+            headers=headers,
+            body=json.dumps({"post_ids": ["dc_chicken#501", "dc_chicken#999"]}),
+        ),
+        **kw,
+    )
+    assert r_status["statusCode"] == 200
+    statuses = json.loads(r_status["body"])["statuses"]
+    assert set(statuses) == {"dc_chicken#501"}
+    assert statuses["dc_chicken#501"]["like_count"] == 3
+
+    # 2) POST /posts/metrics -> posts + 연결된 deals 지표 0원 갱신 (기존 comments 보존)
+    r_metrics = ingest_handler(
+        _http_event(
+            "POST",
+            "/posts/metrics",
+            headers=headers,
+            body=json.dumps(
+                {
+                    "updates": [
+                        {"post_id": "dc_chicken#501", "like_count": 25, "view_count": 400, "comment_count": 7},
+                        {"post_id": "dc_chicken#missing", "like_count": 1, "view_count": 1, "comment_count": 0},
+                    ]
+                }
+            ),
+        ),
+        **kw,
+    )
+    assert r_metrics["statusCode"] == 200
+    assert json.loads(r_metrics["body"]) == {"updated": 1}
+    assert repo.get_post("dc_chicken#501")["like_count"] == 25
+    assert repo.get_post("dc_chicken#501")["comments"] == ["기존 댓글 유지 테스트"]
+    assert repo.get_deal("dc_chicken#501")["max_like_count"] == 25
+
+    # 3) POST /sources/checkpoint -> synced_through_at 갱신 후 GET /sources에 반영
+    r_cp = ingest_handler(
+        _http_event(
+            "POST",
+            "/sources/checkpoint",
+            headers=headers,
+            body=json.dumps({"source_id": "dc_chicken", "synced_through_at": "2026-11-30T15:00:00+09:00"}),
+        ),
+        **kw,
+    )
+    assert r_cp["statusCode"] == 200
+    r_src = ingest_handler(_http_event("GET", "/sources", headers=headers), **kw)
+    dc_src = next(s for s in json.loads(r_src["body"]) if s["source_id"] == "dc_chicken")
+    assert dc_src["synced_through_at"] == "2026-11-30T15:00:00+09:00"
 
 
 def test_worker_lambda_processes_s3_batch_and_reports_item_failures(

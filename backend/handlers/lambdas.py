@@ -25,7 +25,16 @@ from backend.services.chat_agent import HotdealChatService
 from backend.services.refiner import DealRefinerService
 from backend.services.telegram_client import TelegramClient
 from shared.config import Settings, now_kst
-from shared.schemas import CrawlSourceConfig, IngestBatchRequest, IngestBatchResponse
+from shared.schemas import (
+    CrawlSourceConfig,
+    IngestBatchRequest,
+    IngestBatchResponse,
+    PostMetricsBatchRequest,
+    PostStatusItem,
+    PostStatusRequest,
+    PostStatusResponse,
+    SourceSyncCheckpointRequest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +77,37 @@ def ingest_handler(
         active_repo = repo or get_lambda_repository(cfg)
         rows = active_repo.list_crawl_sources(enabled_only=not include_disabled)
         return json_response(200, [CrawlSourceConfig.model_validate(r).model_dump() for r in rows])
+
+    if method == "POST" and path.endswith("/sources/checkpoint"):
+        try:
+            cp = SourceSyncCheckpointRequest.model_validate_json(decode_event_body(event) or "{}")
+        except ValidationError as exc:
+            return json_response(422, {"detail": exc.errors()})
+        active_repo = repo or get_lambda_repository(cfg)
+        active_repo.update_crawl_source_checkpoint(cp.source_id, cp.synced_through_at)
+        return json_response(
+            200,
+            {"status": "ok", "source_id": cp.source_id, "synced_through_at": cp.synced_through_at},
+        )
+
+    if method == "POST" and path.endswith("/posts/status"):
+        try:
+            req = PostStatusRequest.model_validate_json(decode_event_body(event) or "{}")
+        except ValidationError as exc:
+            return json_response(422, {"detail": exc.errors()})
+        active_repo = repo or get_lambda_repository(cfg)
+        raw_statuses = active_repo.get_posts_status(req.post_ids)
+        statuses = {pid: PostStatusItem.model_validate(data) for pid, data in raw_statuses.items()}
+        return json_response(200, PostStatusResponse(statuses=statuses).model_dump())
+
+    if method == "POST" and path.endswith("/posts/metrics"):
+        try:
+            metrics_req = PostMetricsBatchRequest.model_validate_json(decode_event_body(event) or "{}")
+        except ValidationError as exc:
+            return json_response(422, {"detail": exc.errors()})
+        active_repo = repo or get_lambda_repository(cfg)
+        updated = active_repo.refresh_posts_metrics(metrics_req.updates)
+        return json_response(200, {"updated": updated})
 
     if method == "POST" and path.endswith("/ingest"):
         try:
