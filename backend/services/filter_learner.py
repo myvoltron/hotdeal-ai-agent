@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 
 from backend.db import HotdealRepository, create_repository
 from backend.services.gemini_client import GeminiClient
 from shared.config import Settings, configure_logging, get_settings, now_kst
-from shared.schemas import FilterRuleSuggestionBatch
+from shared.schemas import FilterRuleSuggestionBatch, FilterRuleSuggestionItem
 
 logger = logging.getLogger(__name__)
 
@@ -97,10 +98,39 @@ class FilterRuleLearner:
             return False, "invalid_length"
         if kw_lower in FORBIDDEN_BROAD_KEYWORDS:
             return False, "forbidden_broad_keyword"
-        for deal_text in real_deal_texts:
-            if kw_lower in deal_text:
-                return False, "collides_with_real_deal"
+        if any(kw_lower in deal_text for deal_text in real_deal_texts):
+            return False, "collides_with_real_deal"
         return True, None
+
+    def _filter_and_save_suggestions(
+        self,
+        suggestions: Sequence[FilterRuleSuggestionItem],
+        *,
+        min_matched_count: int,
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        real_deal_texts = self.repo.list_all_deal_texts(limit=1000)
+        saved_pending: list[str] = []
+        discarded_unsafe: list[dict[str, str]] = []
+
+        for item in suggestions:
+            kw = item.keyword.strip()
+            if item.matched_count < min_matched_count:
+                continue
+            is_safe, reject_reason = self._is_safe_keyword(kw, real_deal_texts)
+            if not is_safe:
+                logger.info("Discarded unsafe AI rule suggestion '%s' (%s)", kw, reject_reason)
+                discarded_unsafe.append({"keyword": kw, "reason": str(reject_reason)})
+                continue
+            if self.repo.suggest_filter_rule(
+                keyword=kw,
+                reason=item.reason,
+                sample_titles=item.sample_titles[:5],
+                suggested_hits=item.matched_count,
+            ):
+                saved_pending.append(kw)
+                logger.info("Saved PENDING filter rule suggestion: '%s' (hits=%d)", kw, item.matched_count)
+
+        return saved_pending, discarded_unsafe
 
     def run_suggestion_cycle(
         self,
@@ -128,7 +158,6 @@ class FilterRuleLearner:
         existing_rules = self.repo.list_filter_rules(rule_type="BLOCK_TITLE")
         existing_summary = ", ".join(f"{r['keyword']}({r['status']})" for r in existing_rules) or "(없음)"
         titles_block = "\n".join(f"- {p.get('title', '')}" for p in rejected_posts[:200])
-
         prompt = (
             f"이미 등록/거절된 규칙 목록: {existing_summary}\n\n"
             f"최근 {days}일간 LLM에서 비먹거리로 탈락한 제목 목록 ({len(rejected_posts)}건):\n"
@@ -141,29 +170,10 @@ class FilterRuleLearner:
             response_schema=FilterRuleSuggestionBatch,
             log_tag="filter_learner",
         )
-
-        real_deal_texts = self.repo.list_all_deal_texts(limit=1000)
-        saved_pending: list[str] = []
-        discarded_unsafe: list[dict[str, str]] = []
-
-        for item in batch.suggestions:
-            kw = item.keyword.strip()
-            if item.matched_count < min_matched_count:
-                continue
-            is_safe, reject_reason = self._is_safe_keyword(kw, real_deal_texts)
-            if not is_safe:
-                logger.info("Discarded unsafe AI rule suggestion '%s' (%s)", kw, reject_reason)
-                discarded_unsafe.append({"keyword": kw, "reason": str(reject_reason)})
-                continue
-            if self.repo.suggest_filter_rule(
-                keyword=kw,
-                reason=item.reason,
-                sample_titles=item.sample_titles[:5],
-                suggested_hits=item.matched_count,
-            ):
-                saved_pending.append(kw)
-                logger.info("Saved PENDING filter rule suggestion: '%s' (hits=%d)", kw, item.matched_count)
-
+        saved_pending, discarded_unsafe = self._filter_and_save_suggestions(
+            batch.suggestions,
+            min_matched_count=min_matched_count,
+        )
         return {
             "analyzed_posts": len(rejected_posts),
             "proposed": len(batch.suggestions),
@@ -175,16 +185,14 @@ class FilterRuleLearner:
 def _resolve_rule_key(raw_key: str, rule_type: str, source: str | None) -> str:
     """BLOCK_AUTHOR 규칙 키를 `{source}#{author_id}` 형태로 정규화합니다."""
     cleaned = raw_key.strip()
-    if rule_type != "BLOCK_AUTHOR":
-        return cleaned
-    if "#" in cleaned:
+    if rule_type != "BLOCK_AUTHOR" or "#" in cleaned:
         return cleaned
     if source and source.strip():
         return f"{source.strip()}#{cleaned}"
     raise ValueError("BLOCK_AUTHOR 규칙은 --source <source_id> 또는 'source#author_id' 형식이 필요합니다.")
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="filter_rules 반자동 학습 및 규칙 관리 CLI")
     parser.add_argument("--type", dest="rule_type", choices=["BLOCK_TITLE", "BLOCK_AUTHOR"], default="BLOCK_TITLE")
     parser.add_argument(
@@ -200,46 +208,59 @@ def main() -> None:
     )
     parser.add_argument("--reject", type=str, default=None, help="규칙을 REJECTED로 거절 (재제안 방지)")
     parser.add_argument("--disable", type=str, default=None, help="ACTIVE 규칙 일시 비활성화")
-    args = parser.parse_args()
+    return parser
 
+
+def _run_status_update(repo: HotdealRepository, args: argparse.Namespace) -> bool:
+    transitions = (
+        (args.approve, "ACTIVE", args.reason, "APPROVED [{rule_type}] -> ACTIVE: '{key}' (ok={ok})"),
+        (args.reject, "REJECTED", args.reason, "REJECTED [{rule_type}]: '{key}' (ok={ok})"),
+        (args.disable, "DISABLED", "", "DISABLED [{rule_type}]: '{key}' (ok={ok})"),
+    )
+    for raw_key, target_status, reason, message_tmpl in transitions:
+        if not raw_key:
+            continue
+        key = _resolve_rule_key(raw_key, args.rule_type, args.source)
+        ok = repo.set_filter_rule_status(key, target_status, rule_type=args.rule_type, reason=reason)
+        print(message_tmpl.format(rule_type=args.rule_type, key=key, ok=ok))
+        return True
+    return False
+
+
+def _print_rules(repo: HotdealRepository, args: argparse.Namespace) -> None:
+    rules = repo.list_filter_rules(rule_type=args.rule_type, status=args.status)
+    if args.rule_type == "BLOCK_AUTHOR" and args.source:
+        prefix = f"{args.source.strip()}#"
+        rules = [r for r in rules if str(r.get("keyword", "")).startswith(prefix)]
+    if not rules:
+        print("등록된 규칙이 없습니다.")
+        return
+    for r in sorted(rules, key=lambda x: (x.get("status", ""), x.get("keyword", ""))):
+        samples = ", ".join(r.get("sample_titles") or [])
+        sample_part = f" | 예시: {samples}" if samples else ""
+        print(
+            f"[{r['status']}] {r['keyword']} (source={r.get('source')}, "
+            f"hits={r.get('hit_count', 0)}, reason={r.get('reason', '')}){sample_part}"
+        )
+
+
+def main() -> None:
+    args = _build_arg_parser().parse_args()
     configure_logging()
     cfg = get_settings()
     repo = create_repository(cfg, init_db=True, seed_defaults=True)
 
-    if args.approve:
-        key = _resolve_rule_key(args.approve, args.rule_type, args.source)
-        ok = repo.set_filter_rule_status(key, "ACTIVE", rule_type=args.rule_type, reason=args.reason)
-        print(f"APPROVED [{args.rule_type}] -> ACTIVE: '{key}' (ok={ok})")
-    elif args.reject:
-        key = _resolve_rule_key(args.reject, args.rule_type, args.source)
-        ok = repo.set_filter_rule_status(key, "REJECTED", rule_type=args.rule_type, reason=args.reason)
-        print(f"REJECTED [{args.rule_type}]: '{key}' (ok={ok})")
-    elif args.disable:
-        key = _resolve_rule_key(args.disable, args.rule_type, args.source)
-        ok = repo.set_filter_rule_status(key, "DISABLED", rule_type=args.rule_type)
-        print(f"DISABLED [{args.rule_type}]: '{key}' (ok={ok})")
-    elif args.suggest:
+    if _run_status_update(repo, args):
+        return
+    if args.suggest:
         result = FilterRuleLearner(repo=repo, settings=cfg).run_suggestion_cycle(days=args.days)
         print(
             f"분석 완료: 대상 {result['analyzed_posts']}건 | AI 제안 {result['proposed']}건 | "
             f"PENDING 저장 {len(result['saved_pending'])}건 {result['saved_pending']} | "
             f"안전장치 제외 {len(result['discarded_unsafe'])}건"
         )
-    else:
-        rules = repo.list_filter_rules(rule_type=args.rule_type, status=args.status)
-        if args.rule_type == "BLOCK_AUTHOR" and args.source:
-            prefix = f"{args.source.strip()}#"
-            rules = [r for r in rules if str(r.get("keyword", "")).startswith(prefix)]
-        if not rules:
-            print("등록된 규칙이 없습니다.")
-            return
-        for r in sorted(rules, key=lambda x: (x.get("status", ""), x.get("keyword", ""))):
-            samples = ", ".join(r.get("sample_titles") or [])
-            sample_part = f" | 예시: {samples}" if samples else ""
-            print(
-                f"[{r['status']}] {r['keyword']} (source={r.get('source')}, "
-                f"hits={r.get('hit_count', 0)}, reason={r.get('reason', '')}){sample_part}"
-            )
+        return
+    _print_rules(repo, args)
 
 
 if __name__ == "__main__":

@@ -7,19 +7,24 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
-from shared.config import KST, now_kst
+from shared.config import now_kst, parse_iso_kst
+from shared.domain import chunked
 
+_SHORT_DEAL_TYPES: dict[str, str] = {
+    "타겟/계정별": "타겟",
+    "추첨/랜덤": "추첨",
+    "선착순": "선착순",
+}
 
-def parse_iso_kst(iso_str: str | None) -> datetime | None:
-    if not iso_str:
-        return None
-    try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=KST)
-        return dt.astimezone(KST)
-    except ValueError:
-        return None
+__all__ = [
+    "default_expires_at",
+    "format_briefing_messages",
+    "format_deal_for_dedup",
+    "format_deals_for_tool",
+    "format_freshness",
+    "format_price",
+    "parse_iso_kst",
+]
 
 
 def default_expires_at(posted_at_iso: str, hours: int = 12) -> str:
@@ -34,37 +39,36 @@ def format_price(price_krw: int | None) -> str:
     return f"{int(price_krw):,}원"
 
 
+def _format_expiry(expires: datetime | None, current: datetime) -> str:
+    if expires is None:
+        return "마감 미정"
+    if expires <= current:
+        return "마감됨"
+    if expires.date() == current.date():
+        return f"오늘 {expires.strftime('%H:%M')} 마감"
+    if expires.date() == (current + timedelta(days=1)).date():
+        return f"내일 {expires.strftime('%H:%M')} 마감"
+    return f"{expires.strftime('%m/%d %H:%M')} 마감"
+
+
+def _format_elapsed(posted: datetime | None, current: datetime) -> str:
+    if posted is None:
+        return "시각 미상"
+    diff_minutes = max(0, int((current - posted).total_seconds() // 60))
+    if diff_minutes < 1:
+        return "방금 전"
+    if diff_minutes < 60:
+        return f"{diff_minutes}분 전"
+    if diff_minutes < 60 * 24:
+        return f"{diff_minutes // 60}시간 전"
+    return f"{diff_minutes // (60 * 24)}일 전"
+
+
 def format_freshness(posted_at_iso: str | None, expires_at_iso: str | None, now: datetime | None = None) -> str:
     """예: '오늘 19:28 마감 · 7시간 전' (이모지 없음)."""
     current = now or now_kst()
-    posted = parse_iso_kst(posted_at_iso)
-    expires = parse_iso_kst(expires_at_iso)
-
-    if expires:
-        if expires <= current:
-            exp_str = "마감됨"
-        elif expires.date() == current.date():
-            exp_str = f"오늘 {expires.strftime('%H:%M')} 마감"
-        elif expires.date() == (current + timedelta(days=1)).date():
-            exp_str = f"내일 {expires.strftime('%H:%M')} 마감"
-        else:
-            exp_str = f"{expires.strftime('%m/%d %H:%M')} 마감"
-    else:
-        exp_str = "마감 미정"
-
-    if posted:
-        diff_minutes = max(0, int((current - posted).total_seconds() // 60))
-        if diff_minutes < 1:
-            reg_str = "방금 전"
-        elif diff_minutes < 60:
-            reg_str = f"{diff_minutes}분 전"
-        elif diff_minutes < 60 * 24:
-            reg_str = f"{diff_minutes // 60}시간 전"
-        else:
-            reg_str = f"{diff_minutes // (60 * 24)}일 전"
-    else:
-        reg_str = "시각 미상"
-
+    exp_str = _format_expiry(parse_iso_kst(expires_at_iso), current)
+    reg_str = _format_elapsed(parse_iso_kst(posted_at_iso), current)
     return f"{exp_str} · {reg_str}"
 
 
@@ -85,14 +89,8 @@ def _format_deal_headline(deal: Mapping[str, Any]) -> str:
     if price and price not in title_part:
         title_part = f"{title_part} · {price}"
 
-    deal_type = str(deal.get("deal_type") or "").strip()
-    short_type = {
-        "타겟/계정별": "타겟",
-        "추첨/랜덤": "추첨",
-        "선착순": "선착순",
-    }.get(deal_type, "")
+    short_type = _SHORT_DEAL_TYPES.get(str(deal.get("deal_type") or "").strip(), "")
     type_suffix = f" ({_esc(short_type)})" if short_type else ""
-
     return f"<b>{_esc(title_part)}</b>{type_suffix}"
 
 
@@ -119,12 +117,12 @@ def format_briefing_messages(
     current = now or now_kst()
     total = len(deals)
     size = max(1, page_size)
-    total_pages = (total + size - 1) // size
+    pages = list(chunked(deals, size))
+    total_pages = len(pages)
 
     messages: list[str] = []
-    for page_idx in range(total_pages):
+    for page_idx, chunk in enumerate(pages):
         start = page_idx * size
-        chunk = deals[start : start + size]
         page_suffix = f" ({page_idx + 1}/{total_pages})" if total_pages > 1 else ""
         lines = [f"<b>{current.strftime('%m/%d %H:%M')} · 총 {total}건{page_suffix}</b>", ""]
         for idx, deal in enumerate(chunk, start=start + 1):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -20,11 +21,12 @@ from backend.services.gemini_client import GeminiClient
 from backend.services.prefilter import PrefilterService
 from backend.services.telegram_client import TelegramClient
 from shared.config import Settings, get_settings, now_kst
-from shared.domain import merge_candidate_records
+from shared.domain import chunked, merge_candidate_records
 from shared.schemas import (
     DbDedupResult,
     DealRecord,
     InBatchDedupResult,
+    InBatchMergeGroup,
     PostRecord,
     RawPost,
     RefinedPostResult,
@@ -79,8 +81,36 @@ DB_DEDUP_SYSTEM_PROMPT = """너는 신규 먹거리 할인 후보 목록을 기�
 """
 
 
-def _chunked(items: list[Any], size: int) -> list[list[Any]]:
-    return [items[i : i + size] for i in range(0, len(items), size)]
+def _format_candidate_chunk(candidates: Sequence[DealRecord]) -> str:
+    return "\n".join(
+        format_deal_for_dedup(f"[{i}]", d.model_dump(), include_meta=True) for i, d in enumerate(candidates)
+    )
+
+
+def _apply_merge_groups(chunk: Sequence[DealRecord], groups: Sequence[InBatchMergeGroup]) -> list[DealRecord]:
+    working = list(chunk)
+    absorbed: set[int] = set()
+    for group in groups:
+        k = group.keep_index
+        if not (0 <= k < len(working)) or k in absorbed:
+            continue
+        for m in group.merge_indices:
+            if m == k or not (0 <= m < len(working)) or m in absorbed:
+                continue
+            working[k] = merge_candidate_records(working[k], working[m])
+            absorbed.add(m)
+    return [rec for idx, rec in enumerate(working) if idx not in absorbed]
+
+
+def _record_deal_link(
+    deal_id: str,
+    source_post_ids: Sequence[str],
+    final_deal_ids: list[str],
+    post_to_deal_id: dict[str, str],
+) -> None:
+    final_deal_ids.append(deal_id)
+    for sp_id in source_post_ids:
+        post_to_deal_id[sp_id] = deal_id
 
 
 class DealRefinerService:
@@ -156,9 +186,59 @@ class DealRefinerService:
             comments=post.comments,
             last_seen_at=now_iso,
         )
-        deal_id = existing_post.get("deal_id")
-        if deal_id:
+        if deal_id := existing_post.get("deal_id"):
             self.repo.update_deal_metrics(str(deal_id), post.like_count, post.view_count, post.comment_count)
+
+    def _extract_or_record_post(
+        self,
+        post: RawPost,
+        *,
+        current_dt: datetime,
+        now_iso: str,
+        stats: dict[str, int],
+    ) -> tuple[PostRecord, DealRecord] | None:
+        existing_post = self.repo.get_post(post.post_id)
+        if existing_post is not None:
+            self._handle_existing_post(post, existing_post, now_iso)
+            stats["metrics_updated"] += 1
+            return None
+
+        passed, skip_reason = self.prefilter.evaluate(post)
+        if not passed:
+            logger.info("Prefilter skipped %s (%s): %s", post.post_id, skip_reason, post.title[:40])
+            self.repo.upsert_post(PostRecord.from_raw_post(post, now_iso=now_iso, skip_reason=skip_reason))
+            stats["skipped"] += 1
+            return None
+
+        logger.info(
+            "Stage 1 extract (%s): %s [%d imgs]",
+            self.settings.gemini_model,
+            post.post_id,
+            len(post.images),
+        )
+        try:
+            refined = self._extract_post_deal(post, now_iso)
+        except Exception as exc:
+            logger.exception("Stage 1 extract failed for %s: %s", post.post_id, exc)
+            return None
+
+        if not refined.is_deal:
+            self.repo.upsert_post(PostRecord.from_raw_post(post, now_iso=now_iso, is_deal=False))
+            stats["not_deal"] += 1
+            return None
+
+        status, expires_iso = self._finalize_expiration(refined, post, current_dt)
+        action_url = refined.action_url or (post.action_urls[0] if post.action_urls else None)
+        post_rec = PostRecord.from_raw_post(post, now_iso=now_iso, is_deal=True)
+        deal_rec = DealRecord.from_refined_result(
+            refined,
+            post,
+            status=status,
+            expires_at=expires_iso,
+            action_url=action_url,
+            now_iso=now_iso,
+        )
+        return post_rec, deal_rec
 
     def _run_stage1_extract(
         self,
@@ -176,49 +256,11 @@ class DealRefinerService:
                 continue
             seen_in_batch.add(post.post_id)
 
-            existing_post = self.repo.get_post(post.post_id)
-            if existing_post is not None:
-                self._handle_existing_post(post, existing_post, now_iso)
-                stats["metrics_updated"] += 1
-                continue
-
-            passed, skip_reason = self.prefilter.evaluate(post)
-            if not passed:
-                logger.info("Prefilter skipped %s (%s): %s", post.post_id, skip_reason, post.title[:40])
-                self.repo.upsert_post(PostRecord.from_raw_post(post, now_iso=now_iso, skip_reason=skip_reason))
-                stats["skipped"] += 1
-                continue
-
-            logger.info(
-                "Stage 1 extract (%s): %s [%d imgs]",
-                self.settings.gemini_model,
-                post.post_id,
-                len(post.images),
-            )
-            try:
-                refined = self._extract_post_deal(post, now_iso)
-            except Exception as exc:
-                logger.exception("Stage 1 extract failed for %s: %s", post.post_id, exc)
-                continue
-
-            if not refined.is_deal:
-                self.repo.upsert_post(PostRecord.from_raw_post(post, now_iso=now_iso, is_deal=False))
-                stats["not_deal"] += 1
-                continue
-
-            pending_posts[post.post_id] = PostRecord.from_raw_post(post, now_iso=now_iso, is_deal=True)
-            status, expires_iso = self._finalize_expiration(refined, post, current_dt)
-            action_url = refined.action_url or (post.action_urls[0] if post.action_urls else None)
-            candidates.append(
-                DealRecord.from_refined_result(
-                    refined,
-                    post,
-                    status=status,
-                    expires_at=expires_iso,
-                    action_url=action_url,
-                    now_iso=now_iso,
-                )
-            )
+            extracted = self._extract_or_record_post(post, current_dt=current_dt, now_iso=now_iso, stats=stats)
+            if extracted is not None:
+                post_rec, deal_rec = extracted
+                pending_posts[post.post_id] = post_rec
+                candidates.append(deal_rec)
 
         return candidates, pending_posts, stats
 
@@ -230,14 +272,12 @@ class DealRefinerService:
             return candidates
 
         consolidated: list[DealRecord] = []
-        for chunk in _chunked(candidates, self.dedup_chunk_size):
+        for chunk in chunked(candidates, self.dedup_chunk_size):
             if len(chunk) < 2:
                 consolidated.extend(chunk)
                 continue
 
-            lines = [format_deal_for_dedup(f"[{i}]", d.model_dump(), include_meta=True) for i, d in enumerate(chunk)]
-            prompt = "이번 배치에서 추출된 먹거리 할인 후보 목록:\n" + "\n".join(lines)
-
+            prompt = "이번 배치에서 추출된 먹거리 할인 후보 목록:\n" + _format_candidate_chunk(chunk)
             try:
                 result = self.gemini.generate_structured(
                     contents=prompt,
@@ -250,19 +290,7 @@ class DealRefinerService:
                 consolidated.extend(chunk)
                 continue
 
-            working = list(chunk)
-            absorbed: set[int] = set()
-            for group in result.groups:
-                k = group.keep_index
-                if not (0 <= k < len(working)) or k in absorbed:
-                    continue
-                for m in group.merge_indices:
-                    if m == k or not (0 <= m < len(working)) or m in absorbed:
-                        continue
-                    working[k] = merge_candidate_records(working[k], working[m])
-                    absorbed.add(m)
-
-            consolidated.extend(rec for idx, rec in enumerate(working) if idx not in absorbed)
+            consolidated.extend(_apply_merge_groups(chunk, result.groups))
 
         if len(consolidated) < len(candidates):
             logger.info("Stage 2 in-batch dedup compressed %d -> %d deal(s)", len(candidates), len(consolidated))
@@ -285,11 +313,9 @@ class DealRefinerService:
         )
         matched_map: dict[int, str] = {}
 
-        for offset in range(0, len(candidates), self.dedup_chunk_size):
-            chunk = candidates[offset : offset + self.dedup_chunk_size]
-            cand_block = "\n".join(
-                format_deal_for_dedup(f"[{i}]", d.model_dump(), include_meta=True) for i, d in enumerate(chunk)
-            )
+        for chunk_idx, chunk in enumerate(chunked(candidates, self.dedup_chunk_size)):
+            offset = chunk_idx * self.dedup_chunk_size
+            cand_block = _format_candidate_chunk(chunk)
             prompt = f"[신규 배치 후보 목록]:\n{cand_block}\n\n[기존 DB ACTIVE 딜 목록]:\n{db_block}"
 
             try:
@@ -322,26 +348,20 @@ class DealRefinerService:
 
         for idx, cand in enumerate(consolidated):
             existing_id = db_matches.get(idx)
-            if existing_id:
-                merged = self.repo.merge_duplicate_deal(deal_id=existing_id, incoming=cand)
-                if merged:
-                    stats["merged"] += 1
-                    final_deal_ids.append(existing_id)
-                    for sp_id in cand.source_post_ids:
-                        post_to_deal_id[sp_id] = existing_id
-                    logger.info(
-                        "Stage 3 merged batch deal %s into existing DB deal %s (mentions=%d)",
-                        cand.deal_id,
-                        existing_id,
-                        merged.get("mention_count", 1),
-                    )
-                    continue
+            if existing_id and (merged := self.repo.merge_duplicate_deal(deal_id=existing_id, incoming=cand)):
+                stats["merged"] += 1
+                _record_deal_link(existing_id, cand.source_post_ids, final_deal_ids, post_to_deal_id)
+                logger.info(
+                    "Stage 3 merged batch deal %s into existing DB deal %s (mentions=%d)",
+                    cand.deal_id,
+                    existing_id,
+                    merged.get("mention_count", 1),
+                )
+                continue
 
             if self.repo.save_deal(cand):
                 stats["created"] += 1
-                final_deal_ids.append(cand.deal_id)
-                for sp_id in cand.source_post_ids:
-                    post_to_deal_id[sp_id] = cand.deal_id
+                _record_deal_link(cand.deal_id, cand.source_post_ids, final_deal_ids, post_to_deal_id)
                 logger.info(
                     "Created deal %s | status=%s | mentions=%d | price=%s",
                     cand.deal_id,

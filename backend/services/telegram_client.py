@@ -41,6 +41,42 @@ class TelegramClient:
             remaining = remaining[split_idx:].lstrip()
         return chunks
 
+    @staticmethod
+    def _send_chunk(
+        client: httpx.Client,
+        url: str,
+        chat_id: int,
+        chunk: str,
+        *,
+        disable_web_page_preview: bool,
+        parse_mode: str | None,
+    ) -> bool:
+        payload: dict[str, object] = {
+            "chat_id": int(chat_id),
+            "text": chunk,
+            "disable_web_page_preview": disable_web_page_preview,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+
+        try:
+            resp = client.post(url, json=payload)
+            if resp.status_code == 400 and parse_mode:
+                logger.warning("Telegram HTML parse failed (chat_id=%s); retrying as plain text", chat_id)
+                resp = client.post(
+                    url,
+                    json={
+                        "chat_id": int(chat_id),
+                        "text": _HTML_TAG_RE.sub("", chunk),
+                        "disable_web_page_preview": disable_web_page_preview,
+                    },
+                )
+            resp.raise_for_status()
+            return True
+        except Exception as exc:
+            logger.error("Failed to send Telegram message (chat_id=%s): %s", chat_id, exc)
+            return False
+
     def send_message(
         self,
         chat_id: int,
@@ -54,31 +90,16 @@ class TelegramClient:
             return False
 
         url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
-        chunks = self._split_chunks(text)
         ok = True
         with httpx.Client(timeout=15.0) as client:
-            for chunk in chunks:
-                payload: dict[str, object] = {
-                    "chat_id": int(chat_id),
-                    "text": chunk,
-                    "disable_web_page_preview": disable_web_page_preview,
-                }
-                if parse_mode:
-                    payload["parse_mode"] = parse_mode
-                try:
-                    resp = client.post(url, json=payload)
-                    if resp.status_code == 400 and parse_mode:
-                        logger.warning("Telegram HTML parse failed (chat_id=%s); retrying as plain text", chat_id)
-                        resp = client.post(
-                            url,
-                            json={
-                                "chat_id": int(chat_id),
-                                "text": _HTML_TAG_RE.sub("", chunk),
-                                "disable_web_page_preview": disable_web_page_preview,
-                            },
-                        )
-                    resp.raise_for_status()
-                except Exception as exc:
-                    logger.error("Failed to send Telegram message (chat_id=%s): %s", chat_id, exc)
+            for chunk in self._split_chunks(text):
+                if not self._send_chunk(
+                    client,
+                    url,
+                    chat_id,
+                    chunk,
+                    disable_web_page_preview=disable_web_page_preview,
+                    parse_mode=parse_mode,
+                ):
                     ok = False
         return ok

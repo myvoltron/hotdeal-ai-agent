@@ -27,6 +27,39 @@ CORE_BENEFIT_PATTERN = re.compile(
 )
 
 SHORT_CONTENT_MIN_CHARS = 15
+_BLOCKED_AUTHOR_PREFIX = "blocked_author:"
+_BLOCKED_TITLE_PREFIX = "blocked_rule:"
+
+
+def _match_blocked_author(
+    post: RawPost,
+    block_authors: Sequence[str] | frozenset[str] | None,
+) -> str | None:
+    if not block_authors or not post.author_key:
+        return None
+    active_authors = (
+        block_authors
+        if isinstance(block_authors, (set, frozenset))
+        else {str(a).strip() for a in block_authors if str(a).strip()}
+    )
+    return post.author_key if post.author_key in active_authors else None
+
+
+def _match_blocked_title(title: str, block_keywords: Sequence[str] | None) -> str | None:
+    active_blocks = DEFAULT_BLOCK_KEYWORDS if block_keywords is None else block_keywords
+    title_lower = title.lower()
+    for kw in active_blocks:
+        cleaned = (kw or "").strip()
+        if cleaned and cleaned.lower() in title_lower:
+            return cleaned
+    return None
+
+
+def _is_low_signal_short_post(post: RawPost, title: str, content: str) -> bool:
+    if len(content) >= SHORT_CONTENT_MIN_CHARS or post.action_urls:
+        return False
+    combined = f"{title} {content}"
+    return not (re.search(r"\d", combined) or CORE_BENEFIT_PATTERN.search(combined))
 
 
 def run_prefilter(
@@ -48,39 +81,15 @@ def run_prefilter(
     title = (post.title or "").strip()
     content = (post.content or "").strip()
 
-    # 1순위: 빈 제목 / 종료·품절 말머리
     if not title:
         return False, "empty_title", None
-
     if EXPIRED_TITLE_PATTERN.search(title):
         return False, "expired_title_prefix", None
-
-    # 2순위-A: DB 작성자 차단 규칙 (BLOCK_AUTHOR, 커뮤니티별 격리 정확 일치)
-    if block_authors:
-        author_key = post.author_key
-        if author_key:
-            active_authors = (
-                block_authors
-                if isinstance(block_authors, (set, frozenset))
-                else {str(a).strip() for a in block_authors if str(a).strip()}
-            )
-            if author_key in active_authors:
-                return False, f"blocked_author:{author_key}", author_key
-
-    # 2순위-B: DB 제목 차단 규칙 (BLOCK_TITLE)
-    active_blocks = DEFAULT_BLOCK_KEYWORDS if block_keywords is None else block_keywords
-    title_lower = title.lower()
-    for kw in active_blocks:
-        cleaned = (kw or "").strip()
-        if cleaned and cleaned.lower() in title_lower:
-            return False, f"blocked_rule:{cleaned}", cleaned
-
-    # 3순위: 초단문 뻘글 컷 (소스/이미지 여부 무관 — 디시 자짤 및 무정보 짤방 차단)
-    combined = f"{title} {content}"
-    has_digit = bool(re.search(r"\d", combined))
-    has_core_benefit = bool(CORE_BENEFIT_PATTERN.search(combined))
-    has_action_url = bool(post.action_urls)
-    if len(content) < SHORT_CONTENT_MIN_CHARS and not has_digit and not has_core_benefit and not has_action_url:
+    if blocked_author := _match_blocked_author(post, block_authors):
+        return False, f"{_BLOCKED_AUTHOR_PREFIX}{blocked_author}", blocked_author
+    if blocked_kw := _match_blocked_title(title, block_keywords):
+        return False, f"{_BLOCKED_TITLE_PREFIX}{blocked_kw}", blocked_kw
+    if _is_low_signal_short_post(post, title, content):
         return False, "short_low_signal_post", None
 
     return True, None, None
@@ -132,6 +141,6 @@ class PrefilterService:
             block_authors=authors,
         )
         if not passed and matched_key and self.repo is not None:
-            rule_type = "BLOCK_AUTHOR" if (skip_reason or "").startswith("blocked_author:") else "BLOCK_TITLE"
+            rule_type = "BLOCK_AUTHOR" if (skip_reason or "").startswith(_BLOCKED_AUTHOR_PREFIX) else "BLOCK_TITLE"
             self.repo.increment_filter_rule_hit(matched_key, rule_type=rule_type)
         return passed, skip_reason
