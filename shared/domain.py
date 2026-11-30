@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any, TypeVar
 
 from shared.schemas import DealRecord
+
+T = TypeVar("T")
 
 _SEARCHABLE_DEAL_FIELDS: tuple[str, ...] = (
     "brand_product",
@@ -13,6 +15,14 @@ _SEARCHABLE_DEAL_FIELDS: tuple[str, ...] = (
     "summary_ko",
     "platform",
 )
+
+
+def chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
+    """시퀀스를 size 단위의 연속 청크로 분할해 순회합니다."""
+    if size < 1:
+        raise ValueError(f"Chunk size must be >= 1, got {size}")
+    for idx in range(0, len(items), size):
+        yield items[idx : idx + size]
 
 
 def merge_unique(existing: Sequence[str], incoming: Sequence[str], limit: int = 12) -> list[str]:

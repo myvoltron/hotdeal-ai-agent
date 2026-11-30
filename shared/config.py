@@ -23,6 +23,17 @@ def now_kst_iso() -> str:
     return now_kst().isoformat(timespec="seconds")
 
 
+def parse_iso_kst(iso_str: str | None) -> datetime | None:
+    """ISO-8601 문자열을 KST aware datetime으로 변환합니다."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        return dt.replace(tzinfo=KST) if dt.tzinfo is None else dt.astimezone(KST)
+    except ValueError:
+        return None
+
+
 def configure_logging(level: int = logging.INFO) -> None:
     """Lambda · 수집기 · CLI 공용 로깅 포맷 및 레벨을 설정합니다."""
     logging.basicConfig(
