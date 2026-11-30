@@ -1,31 +1,34 @@
 [project]
 name = "hotdeal-ai-agent"
-version = "0.2.0"
-description = "먹거리 특화 핫딜 어그리게이터 (Local-First Hybrid Serverless)"
+version = "0.3.0"
+description = "먹거리 특화 핫딜 어그리게이터 (AWS Serverless + Local Edge Collector)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-  "apscheduler>=3.10.0",
-  "beautifulsoup4>=4.12.0",
-  "boto3>=1.35.0",
-  "curl-cffi>=0.7.0",
-  "fastapi>=0.115.0",
   "google-genai>=1.0.0",
   "httpx>=0.27.0",
-  "lxml>=5.0.0",
-  "pillow>=10.0.0",
   "pydantic>=2.0.0",
   "python-dotenv>=1.0.0",
-  "python-telegram-bot>=21.0",
-  "uvicorn>=0.32.0",
 ]
 
 [dependency-groups]
+aws-sdk = [
+  "boto3>=1.35.0",
+]
+collector = [
+  "beautifulsoup4>=4.12.0",
+  "curl-cffi>=0.7.0",
+  "lxml>=5.0.0",
+  "pillow>=10.0.0",
+]
 dev = [
   "moto[dynamodb]>=5.2.6",
   "pytest>=8.0.0",
   "ruff>=0.15.6",
 ]
+
+[tool.uv]
+default-groups = ["aws-sdk", "collector", "dev"]
 
 [tool.ruff]
 line-length = 120
@@ -39,5 +42,5 @@ pythonpath = ["."]
 [tool.pyright]
 venvPath = "."
 venv = ".venv"
-pythonVersion = "3.14"
+pythonVersion = "3.13"
 extraPaths = ["."]
