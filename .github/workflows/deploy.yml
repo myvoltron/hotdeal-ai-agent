@@ -46,7 +46,7 @@ jobs:
           elif [ "${{ github.event_name }}" != "push" ] || [ "${{ github.ref }}" != "refs/heads/main" ]; then
             echo "should_deploy=false" >> "$GITHUB_OUTPUT"
           elif git diff --quiet "${{ github.event.before }}" "${{ github.sha }}" -- \
-            backend/ shared/ deploy/ template.yaml Makefile pyproject.toml uv.lock .python-version .github/workflows/deploy.yml 2>/dev/null; then
+            backend/ collector/ shared/ deploy/ template.yaml Makefile pyproject.toml uv.lock .python-version .github/workflows/deploy.yml 2>/dev/null; then
             echo "should_deploy=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_deploy=true" >> "$GITHUB_OUTPUT"
@@ -95,6 +95,6 @@ jobs:
             --region "${AWS_REGION}" \
             --resolve-s3 \
             --capabilities CAPABILITY_IAM \
-            --parameter-overrides "TelegramChatId=${{ secrets.TELEGRAM_CHAT_ID }}" \
+            --parameter-overrides "DiscordPublicKey=${{ secrets.DISCORD_PUBLIC_KEY }}" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset
