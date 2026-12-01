@@ -358,3 +358,30 @@ def test_ingest_api_client_send_posts_default_batch_chunking(monkeypatch: pytest
     assert DEFAULT_INGEST_BATCH_SIZE == 20
     assert sent_sizes == [20, 20, 5]
     assert accepted == 45
+
+
+def test_download_and_encode_images_skips_oversized_responses():
+    from collector.base import MAX_IMAGE_BYTES
+
+    collector = DCInsideCollector(gallery_id="chicken")
+
+    class _FakeSession:
+        def get(self, url: str, headers: dict[str, str], timeout: int) -> SimpleNamespace:
+            if "by-header" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    headers={"content-length": str(MAX_IMAGE_BYTES + 1)},
+                    content=b"small",
+                )
+            return SimpleNamespace(
+                status_code=200,
+                headers={},
+                content=b"x" * (MAX_IMAGE_BYTES + 1),
+            )
+
+    collector.session = _FakeSession()
+    result = collector.download_and_encode_images(
+        ["https://img.example/by-header.jpg", "https://img.example/by-body.jpg"],
+        referer="https://gall.dcinside.com/",
+    )
+    assert result == []

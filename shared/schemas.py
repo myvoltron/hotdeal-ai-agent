@@ -67,7 +67,7 @@ class RawPost(BaseModel):
 class IngestBatchRequest(BaseModel):
     """POST /ingest 요청 바디."""
 
-    posts: list[RawPost] = Field(default_factory=list)
+    posts: list[RawPost] = Field(default_factory=list, max_length=100)
 
 
 class IngestBatchResponse(BaseModel):
@@ -80,7 +80,7 @@ class IngestBatchResponse(BaseModel):
 class PostStatusRequest(BaseModel):
     """POST /posts/status 요청 바디 (수집기 중복/갱신 판별용)."""
 
-    post_ids: list[str] = Field(default_factory=list)
+    post_ids: list[str] = Field(default_factory=list, max_length=500)
 
 
 class PostStatusItem(BaseModel):
@@ -111,14 +111,14 @@ class PostMetricUpdate(BaseModel):
 class PostMetricsBatchRequest(BaseModel):
     """POST /posts/metrics 요청 바디."""
 
-    updates: list[PostMetricUpdate] = Field(default_factory=list)
+    updates: list[PostMetricUpdate] = Field(default_factory=list, max_length=200)
 
 
 class SourceSyncCheckpointRequest(BaseModel):
     """POST /sources/checkpoint 요청 바디 (무누락 완료 시각 전진)."""
 
-    source_id: str
-    synced_through_at: str
+    source_id: str = Field(min_length=1, max_length=64)
+    synced_through_at: str = Field(min_length=1, max_length=64)
 
 
 class RefinedPostResult(BaseModel):

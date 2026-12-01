@@ -485,13 +485,21 @@ class HotdealRepository:
         sources.sort(key=lambda s: str(s.get("source_id", "")))
         return sources
 
-    def update_crawl_source_checkpoint(self, source_id: str, synced_through_at: str) -> None:
+    def update_crawl_source_checkpoint(self, source_id: str, synced_through_at: str) -> bool:
         """구멍 없이 전수 수집 완료된 시각(synced_through_at)을 crawl_sources에 갱신합니다."""
-        self.crawl_sources_table.update_item(
-            Key={"source_id": source_id},
-            UpdateExpression="SET synced_through_at = :st, updated_at = :ts",
-            ExpressionAttributeValues={":st": synced_through_at, ":ts": now_kst_iso()},
-        )
+        try:
+            self.crawl_sources_table.update_item(
+                Key={"source_id": source_id},
+                UpdateExpression="SET synced_through_at = :st, updated_at = :ts",
+                ConditionExpression="attribute_exists(source_id)",
+                ExpressionAttributeValues={":st": synced_through_at, ":ts": now_kst_iso()},
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                logger.warning("Ignoring checkpoint update for unknown crawl source: %s", source_id)
+                return False
+            raise
 
 
 def create_repository(

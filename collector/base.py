@@ -22,6 +22,7 @@ from shared.schemas import EncodedImage, RawPost
 logger = logging.getLogger(__name__)
 
 _URL_IN_TEXT_PATTERN = re.compile(r"https?://[^\s<>\"'()]+")
+MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5MB
 
 __all__ = [
     "BaseCollector",
@@ -147,6 +148,17 @@ class BaseCollector(ABC):
             try:
                 resp = self.session.get(url, headers={"Referer": referer}, timeout=10)
                 if resp.status_code != 200 or not resp.content:
+                    continue
+                content_length = (getattr(resp, "headers", None) or {}).get("content-length")
+                if content_length is not None:
+                    try:
+                        if int(content_length) > MAX_IMAGE_BYTES:
+                            logger.debug("Skipping oversized image (%s bytes): %s", content_length, url)
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                if len(resp.content) > MAX_IMAGE_BYTES:
+                    logger.debug("Skipping oversized image (%d bytes): %s", len(resp.content), url)
                     continue
                 encoded = resize_image_to_base64(resp.content, source_url=url)
                 if encoded:

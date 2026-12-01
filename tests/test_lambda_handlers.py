@@ -1,22 +1,31 @@
-"""AWS Lambda 핸들러 5종(Ingest / Worker / Briefing / Discord Interactions / Collector) 및 SSM 로드 단위 테스트."""
+"""AWS Lambda 핸들러 6종(Ingest / Worker / Briefing / Discord Webhook·Worker / Collector) 및 보안 단위 테스트."""
 
 from __future__ import annotations
 
 import base64
 import io
 import json
-from types import SimpleNamespace
+import logging
+import time
 from typing import Any
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from backend.db import HotdealRepository
 from backend.handlers.collector import collector_handler
-from backend.handlers.lambdas import briefing_handler, discord_webhook_handler, ingest_handler, worker_handler
+from backend.handlers.lambdas import (
+    briefing_handler,
+    discord_webhook_handler,
+    discord_worker_handler,
+    ingest_handler,
+    worker_handler,
+)
 from backend.handlers.runtime import load_ssm_secrets, reset_runtime_cache
-from backend.services.chat_agent import HotdealChatService
+from backend.services.chat_agent import HELP_MESSAGE, HotdealChatService
+from backend.services.discord_client import DiscordClient
 from backend.services.refiner import DealRefinerService
 from shared.config import Settings, get_settings, now_kst_iso
 from shared.schemas import (
@@ -101,7 +110,7 @@ def test_load_ssm_secrets_populates_missing_and_caches(monkeypatch: pytest.Monke
     reset_runtime_cache()
 
 
-def test_ingest_lambda_health_sources_and_claim_check(repo: HotdealRepository, test_settings: Settings):
+def test_ingest_lambda_sources_routing_and_claim_check(repo: HotdealRepository, test_settings: Settings):
     s3, sqs = _FakeS3(), _FakeSqs()
     kw = dict(
         settings=test_settings,
@@ -112,8 +121,12 @@ def test_ingest_lambda_health_sources_and_claim_check(repo: HotdealRepository, t
         queue_url="https://sqs.ap-northeast-2.amazonaws.com/123/test-q",
     )
 
-    assert ingest_handler(_http_event("GET", "/health"), **kw)["statusCode"] == 200
+    assert ingest_handler(_http_event("GET", "/health"), **kw)["statusCode"] == 401
+    assert ingest_handler(_http_event("GET", "/health", headers={"x-api-key": "test-key"}), **kw)["statusCode"] == 404
     assert ingest_handler(_http_event("GET", "/sources", headers={"x-api-key": "bad"}), **kw)["statusCode"] == 401
+    assert (
+        ingest_handler(_http_event("POST", "/foo/ingest", headers={"x-api-key": "test-key"}), **kw)["statusCode"] == 404
+    )
 
     r_src = ingest_handler(_http_event("GET", "/sources", headers={"x-api-key": "test-key"}), **kw)
     assert r_src["statusCode"] == 200
@@ -147,6 +160,24 @@ def test_ingest_lambda_health_sources_and_claim_check(repo: HotdealRepository, t
         **kw,
     )
     assert r_bad["statusCode"] == 422
+
+    too_many = {
+        "posts": [
+            {
+                "source": "dc_chicken",
+                "source_post_id": str(i),
+                "title": "치킨 할인",
+                "post_url": f"https://example.com/{i}",
+                "posted_at": now_kst_iso(),
+            }
+            for i in range(101)
+        ]
+    }
+    r_too_many = ingest_handler(
+        _http_event("POST", "/ingest", headers={"x-api-key": "test-key"}, body=json.dumps(too_many)),
+        **kw,
+    )
+    assert r_too_many["statusCode"] == 422
 
 
 def test_ingest_lambda_posts_status_metrics_and_checkpoint(repo: HotdealRepository, test_settings: Settings):
@@ -235,6 +266,18 @@ def test_ingest_lambda_posts_status_metrics_and_checkpoint(repo: HotdealReposito
     dc_src = next(s for s in json.loads(r_src["body"]) if s["source_id"] == "dc_chicken")
     assert dc_src["synced_through_at"] == "2026-11-30T15:00:00+09:00"
 
+    # 4) 존재하지 않는 source_id로 체크포인트 갱신 시도 -> 404 (임의 행 생성 방지)
+    r_cp_missing = ingest_handler(
+        _http_event(
+            "POST",
+            "/sources/checkpoint",
+            headers=headers,
+            body=json.dumps({"source_id": "unknown_src", "synced_through_at": "2026-11-30T15:00:00+09:00"}),
+        ),
+        **kw,
+    )
+    assert r_cp_missing["statusCode"] == 404
+
 
 def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
     repo: HotdealRepository,
@@ -282,9 +325,15 @@ def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
     assert repo.get_deal("naver_cafe#701") is not None
 
 
-def _signed_discord_event(priv_key: Ed25519PrivateKey, payload: dict[str, Any], *, bad_sig: bool = False) -> dict:
+def _signed_discord_event(
+    priv_key: Ed25519PrivateKey,
+    payload: dict[str, Any],
+    *,
+    bad_sig: bool = False,
+    ts_offset: int = 0,
+) -> dict[str, Any]:
     body = json.dumps(payload, ensure_ascii=False)
-    ts = "1733000000"
+    ts = str(int(time.time()) + ts_offset)
     sig = "00" * 64 if bad_sig else priv_key.sign((ts + body).encode("utf-8")).hex()
     return _http_event(
         "POST",
@@ -294,7 +343,7 @@ def _signed_discord_event(priv_key: Ed25519PrivateKey, payload: dict[str, Any], 
     )
 
 
-def test_briefing_and_discord_webhook_lambdas(
+def test_briefing_and_discord_lambdas(
     repo: HotdealRepository,
     discord: FakeDiscord,
     test_settings: Settings,
@@ -335,68 +384,137 @@ def test_briefing_and_discord_webhook_lambdas(
         ]
     )
     chat = HotdealChatService(repo=repo, settings=test_settings, genai_client=fake_ai)
-    ctx = SimpleNamespace(function_name="hotdeal-ai-agent-DiscordWebhookFunction-test")
     wh_kw = dict(
         settings=test_settings,
-        repo=repo,
-        discord=discord,
-        chat_service=chat,
         public_key=pub_hex,
+        allowed_guild_ids="guild-1",
+        worker_function_name="discord-worker-fn",
         lambda_client=_FakeLambda(),
     )
 
-    # 1) 잘못된 Ed25519 서명 -> 401
-    r_unauth = discord_webhook_handler(_signed_discord_event(priv_key, {"type": 1}, bad_sig=True), ctx, **wh_kw)
-    assert r_unauth["statusCode"] == 401
+    # 1) 잘못된 Ed25519 서명 및 만료된 타임스탬프(±5분 초과) -> 401
+    assert (
+        discord_webhook_handler(_signed_discord_event(priv_key, {"type": 1}, bad_sig=True), **wh_kw)["statusCode"]
+        == 401
+    )
+    assert (
+        discord_webhook_handler(_signed_discord_event(priv_key, {"type": 1}, ts_offset=-600), **wh_kw)["statusCode"]
+        == 401
+    )
 
-    # 2) PING(type=1) -> PONG(type=1)
-    r_ping = discord_webhook_handler(_signed_discord_event(priv_key, {"type": 1}), ctx, **wh_kw)
+    # 2) PING(type=1) -> allowed_guild_ids="" 여도 URL 검증용 PONG 응답
+    r_ping = discord_webhook_handler(
+        _signed_discord_event(priv_key, {"type": 1}),
+        settings=test_settings,
+        public_key=pub_hex,
+        allowed_guild_ids="",
+    )
     assert r_ping["statusCode"] == 200
     assert json.loads(r_ping["body"]) == {"type": 1}
 
-    # 3) /help -> 즉시 응답(type=4)
+    # 3) Fail-Closed: 허용 서버 미설정("") · 미허용 서버 · DM(guild_id 없음) 모두 차단
+    for bad_guild_kw, bad_event in (
+        ({**wh_kw, "allowed_guild_ids": ""}, {"type": 2, "guild_id": "guild-1", "data": {"name": "help"}}),
+        (wh_kw, {"type": 2, "guild_id": "guild-other", "data": {"name": "help"}}),
+        (wh_kw, {"type": 2, "data": {"name": "help"}}),
+    ):
+        r_denied = discord_webhook_handler(_signed_discord_event(priv_key, bad_event), **bad_guild_kw)
+        assert r_denied["statusCode"] == 200
+        assert json.loads(r_denied["body"])["data"]["flags"] == 64
+        assert "접근 권한" in json.loads(r_denied["body"])["data"]["content"]
+
+    # 4) 허용 서버 /help -> Worker 호출 없이 즉시 응답(type=4)
     r_help = discord_webhook_handler(
-        _signed_discord_event(priv_key, {"type": 2, "member": {"user": {"id": "100"}}, "data": {"name": "help"}}),
-        ctx,
+        _signed_discord_event(priv_key, {"type": 2, "guild_id": "guild-1", "data": {"name": "help"}}),
         **wh_kw,
     )
     assert json.loads(r_help["body"])["type"] == 4
-    assert "먹거리 핫딜 비서" in json.loads(r_help["body"])["data"]["content"]
+    assert json.loads(r_help["body"])["data"]["content"] == HELP_MESSAGE
+    assert len(invoked) == 0
 
-    # 4) /ask, /brief -> 즉시 Deferred(type=5) + 비동기 self-invoke -> 후처리 follow-up 응답(링크 포함)
+    # 5) 500자 초과 /ask 질문 -> Ephemeral 거절
+    r_long = discord_webhook_handler(
+        _signed_discord_event(
+            priv_key,
+            {
+                "type": 2,
+                "guild_id": "guild-1",
+                "application_id": "111222333",
+                "token": "tok-long",
+                "data": {"name": "ask", "options": [{"name": "question", "value": "가" * 501}]},
+            },
+        ),
+        **wh_kw,
+    )
+    assert json.loads(r_long["body"])["data"]["flags"] == 64
+    assert "500자 이하" in json.loads(r_long["body"])["data"]["content"]
+
+    # 6) /brief, /ask -> DiscordWorkerFunction 비동기 invoke + 즉시 Deferred(type=5) -> Worker 실행 검증
     for cmd_payload in (
         {
             "type": 2,
-            "application_id": "app-1",
+            "guild_id": "guild-1",
+            "application_id": "111222333",
             "token": "tok-brief",
-            "member": {"user": {"id": "100"}},
             "data": {"name": "brief"},
         },
         {
             "type": 2,
-            "application_id": "app-1",
+            "guild_id": "guild-1",
+            "application_id": "111222333",
             "token": "tok-ask",
-            "member": {"user": {"id": "100"}},
             "data": {"name": "ask", "options": [{"name": "question", "value": "커피 할인 있어?"}]},
         },
     ):
-        r_defer = discord_webhook_handler(_signed_discord_event(priv_key, cmd_payload), ctx, **wh_kw)
+        r_defer = discord_webhook_handler(_signed_discord_event(priv_key, cmd_payload), **wh_kw)
         assert r_defer["statusCode"] == 200
         assert json.loads(r_defer["body"]) == {"type": 5}
 
     assert len(invoked) == 2
-    assert all(call["InvocationType"] == "Event" for call in invoked)
+    assert all(call["FunctionName"] == "discord-worker-fn" and call["InvocationType"] == "Event" for call in invoked)
 
+    worker_kw = dict(settings=test_settings, repo=repo, discord=discord, chat_service=chat)
     for call in invoked:
-        async_ev = json.loads(call["Payload"].decode("utf-8"))
-        res_async = discord_webhook_handler(async_ev, ctx, **wh_kw)
-        assert res_async["ok"] is True
+        worker_ev = json.loads(call["Payload"].decode("utf-8"))
+        res_worker = discord_worker_handler(worker_ev, **worker_kw)
+        assert res_worker["ok"] is True
 
     assert any(tok == "tok-brief" and "브리핑 완료" in text for _, tok, text in discord.edited)
     assert any(
         tok == "tok-ask" and "컴포즈 아메리카노 900원" in text and "[원문](<https://example.com/b1>)" in text
         for _, tok, text in discord.edited
     )
+
+
+def test_discord_client_masks_tokens_in_error_logs(
+    test_settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    secret_wh = "https://discord.com/api/webhooks/123456789/SUPER_SECRET_WEBHOOK_TOKEN"
+    secret_interaction_tok = "SUPER_SECRET_INTERACTION_TOKEN"
+    cfg = test_settings.model_copy(update={"discord_webhook_url": secret_wh})
+    client = DiscordClient(cfg)
+
+    def _boom_post(self: Any, url: str, **kwargs: Any) -> httpx.Response:
+        req = httpx.Request("POST", url)
+        return httpx.Response(500, request=req)
+
+    def _boom_patch(self: Any, url: str, **kwargs: Any) -> httpx.Response:
+        raise httpx.ConnectError("network failure", request=httpx.Request("PATCH", url))
+
+    monkeypatch.setattr(httpx.Client, "post", _boom_post)
+    monkeypatch.setattr(httpx.Client, "patch", _boom_patch)
+
+    with caplog.at_level(logging.ERROR):
+        assert client.send_message("테스트 브리핑") is False
+        assert client.edit_interaction_response("111222333", secret_interaction_tok, "테스트 답변") is False
+
+    assert secret_wh not in caplog.text
+    assert "SUPER_SECRET_WEBHOOK_TOKEN" not in caplog.text
+    assert secret_interaction_tok not in caplog.text
+    assert "status=500" in caplog.text
+    assert "error=ConnectError" in caplog.text
 
 
 def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkpoint(

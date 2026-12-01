@@ -1,4 +1,4 @@
-"""AWS Lambda 진입점 4종 (Ingest API · SQS Worker · EventBridge Briefing · Discord Interactions)."""
+"""AWS Lambda 진입점 5종 (Ingest API · SQS Worker · EventBridge Briefing · Discord Webhook·Worker)."""
 
 from __future__ import annotations
 
@@ -22,15 +22,18 @@ from backend.handlers.runtime import (
     resolve_ingest_storage,
 )
 from backend.services.briefing import run_briefing
-from backend.services.chat_agent import HotdealChatService
+from backend.services.chat_agent import HELP_MESSAGE, HotdealChatService
 from backend.services.discord_client import (
     EPHEMERAL_FLAG,
+    MAX_DISCORD_QUESTION_LEN,
     SUPPRESS_EMBEDS_FLAG,
     DiscordClient,
+    is_valid_interaction_target,
+    parse_guild_ids,
     verify_discord_signature,
 )
 from backend.services.refiner import DealRefinerService
-from shared.config import Settings
+from shared.config import Settings, configure_logging, get_settings
 from shared.schemas import (
     CrawlSourceConfig,
     IngestBatchRequest,
@@ -78,7 +81,8 @@ def _handle_checkpoint(event: dict[str, Any], repo: HotdealRepository) -> dict[s
     cp, err = _parse_json_body(event, SourceSyncCheckpointRequest)
     if err or cp is None:
         return err  # type: ignore[return-value]
-    repo.update_crawl_source_checkpoint(cp.source_id, cp.synced_through_at)
+    if not repo.update_crawl_source_checkpoint(cp.source_id, cp.synced_through_at):
+        return json_response(404, {"detail": "Crawl source not found"})
     return json_response(200, {"status": "ok", "source_id": cp.source_id, "synced_through_at": cp.synced_through_at})
 
 
@@ -143,12 +147,10 @@ def ingest_handler(
     bucket_name: str | None = None,
     queue_url: str | None = None,
 ) -> dict[str, Any]:
-    """API Gateway HTTP API 핸들러 (GET /health, GET /sources, POST /ingest -> S3 + SQS)."""
+    """API Gateway HTTP API 핸들러 (GET /sources, POST /posts/*, POST /sources/checkpoint, POST /ingest)."""
+    _ = context
     cfg = settings or get_runtime_settings()
     method, path = _extract_route(event)
-
-    if method == "GET" and path.endswith("/health"):
-        return json_response(200, {"status": "ok", "mode": "aws-lambda"})
 
     if not cfg.ingest_api_key:
         logger.error("INGEST_API_KEY is not configured.")
@@ -157,7 +159,7 @@ def ingest_handler(
     if not hmac.compare_digest(get_header(event, "X-API-Key"), cfg.ingest_api_key):
         return json_response(401, {"detail": "Invalid API Key"})
 
-    if method == "POST" and path.endswith("/ingest"):
+    if method == "POST" and path == "/ingest":
         return _handle_ingest(
             event,
             cfg,
@@ -167,15 +169,15 @@ def ingest_handler(
             queue_url=queue_url,
         )
 
-    repo_routes = (
-        ("GET", "/sources", _handle_sources),
-        ("POST", "/sources/checkpoint", _handle_checkpoint),
-        ("POST", "/posts/status", _handle_posts_status),
-        ("POST", "/posts/metrics", _handle_posts_metrics),
-    )
-    for route_method, suffix, handler in repo_routes:
-        if method == route_method and path.endswith(suffix):
-            return handler(event, repo or get_lambda_repository(cfg))
+    repo_routes = {
+        ("GET", "/sources"): _handle_sources,
+        ("POST", "/sources/checkpoint"): _handle_checkpoint,
+        ("POST", "/posts/status"): _handle_posts_status,
+        ("POST", "/posts/metrics"): _handle_posts_metrics,
+    }
+    handler = repo_routes.get((method, path))
+    if handler is not None:
+        return handler(event, repo or get_lambda_repository(cfg))
 
     return json_response(404, {"detail": "Not Found"})
 
@@ -190,6 +192,7 @@ def worker_handler(
     s3_client: Any | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """SQS 트리거 정제 워커 Lambda (S3 Claim-Check 로드 -> DealRefinerService.process_batch)."""
+    _ = context
     cfg = settings or get_runtime_settings()
     active_repo = repo or get_lambda_repository(cfg)
     active_refiner = refiner or DealRefinerService(repo=active_repo, discord=DiscordClient(cfg), settings=cfg)
@@ -220,6 +223,7 @@ def briefing_handler(
     discord: Any | None = None,
 ) -> dict[str, int]:
     """EventBridge Scheduler 정기 브리핑 Lambda (09:00 / 12:00 / 17:00 KST)."""
+    _ = (event, context)
     cfg = settings or get_runtime_settings()
     result = run_briefing(repo or get_lambda_repository(cfg), discord or DiscordClient(cfg), settings=cfg)
     logger.info("Scheduled briefing finished: %s", result)
@@ -258,19 +262,112 @@ def _verify_and_parse_interaction(
         return None, json_response(400, {"detail": "Invalid JSON payload"})
 
 
-def _run_discord_async_command(
+def _get_webhook_settings() -> Settings:
+    """DiscordWebhookFunction 전용 경량 설정 로드 (SSM 시크릿 조회 생략)."""
+    configure_logging(logging.INFO)
+    return get_settings()
+
+
+def discord_webhook_handler(
     event: dict[str, Any],
+    context: Any = None,
     *,
-    cfg: Settings,
-    repo: HotdealRepository | None,
-    discord: Any | None,
-    chat_service: HotdealChatService | None,
+    settings: Settings | None = None,
+    public_key: str | None = None,
+    allowed_guild_ids: str | None = None,
+    worker_function_name: str | None = None,
+    lambda_client: Any | None = None,
 ) -> dict[str, Any]:
-    """Self-async 호출로 전달된 /ask, /brief를 처리해 Discord Follow-up API로 답변을 갱신합니다."""
-    command = str(event.get("command") or "").strip().lower()
-    question = str(event.get("question") or "").strip()
-    application_id = str(event.get("application_id") or "").strip()
-    token = str(event.get("token") or "").strip()
+    """API Gateway Discord Interactions 접수 전용 Lambda (서명·서버 인가 후 즉시 응답 또는 Worker 위임)."""
+    _ = context
+    cfg = settings or _get_webhook_settings()
+
+    expected_key = (public_key if public_key is not None else cfg.discord_public_key).strip()
+    interaction, err = _verify_and_parse_interaction(event, expected_key)
+    if err or interaction is None:
+        return err  # type: ignore[return-value]
+
+    interaction_type = int(interaction.get("type") or 0)
+    if interaction_type == _DISCORD_INTERACTION_PING:
+        return json_response(200, {"type": _DISCORD_RESPONSE_PONG})
+    if interaction_type != _DISCORD_INTERACTION_COMMAND:
+        return json_response(400, {"detail": "Unsupported interaction type"})
+
+    allowed = parse_guild_ids(allowed_guild_ids if allowed_guild_ids is not None else cfg.allowed_discord_guild_ids)
+    guild_id = str(interaction.get("guild_id") or "").strip()
+    if not allowed or not guild_id or guild_id not in allowed:
+        logger.warning("Rejected Discord command from unauthorized guild_id=%s", guild_id or "(none)")
+        return _discord_message_response("접근 권한이 없습니다.", ephemeral=True)
+
+    data = interaction.get("data") or {}
+    cmd_name = str(data.get("name") or "").strip().lower()
+
+    if cmd_name in ("help", "start"):
+        return _discord_message_response(HELP_MESSAGE)
+
+    if cmd_name not in ("ask", "brief"):
+        return _discord_message_response("지원하지 않는 명령어입니다. /help를 확인해 주세요.", ephemeral=True)
+
+    question = _extract_command_option(data, "question") if cmd_name == "ask" else ""
+    if cmd_name == "ask":
+        if not question:
+            return _discord_message_response("질문 내용을 입력해 주세요.", ephemeral=True)
+        if len(question) > MAX_DISCORD_QUESTION_LEN:
+            return _discord_message_response(
+                f"질문은 {MAX_DISCORD_QUESTION_LEN}자 이하로 입력해 주세요.",
+                ephemeral=True,
+            )
+
+    target_fn = (
+        worker_function_name if worker_function_name is not None else os.getenv("DISCORD_WORKER_FUNCTION_NAME", "")
+    ).strip()
+    if not target_fn:
+        logger.error("DISCORD_WORKER_FUNCTION_NAME is not configured.")
+        return json_response(500, {"detail": "Discord worker function is not configured"})
+
+    application_id = str(interaction.get("application_id") or "").strip()
+    token = str(interaction.get("token") or "").strip()
+    if not is_valid_interaction_target(application_id, token):
+        logger.warning("Invalid interaction target metadata received for command '%s'.", cmd_name)
+        return json_response(400, {"detail": "Invalid interaction metadata"})
+
+    async_payload = {
+        "command": cmd_name,
+        "question": question,
+        "application_id": application_id,
+        "token": token,
+    }
+    lmb = lambda_client or get_aws_client("lambda", cfg.aws_region)
+    lmb.invoke(
+        FunctionName=target_fn,
+        InvocationType="Event",
+        Payload=json.dumps(async_payload, ensure_ascii=False).encode("utf-8"),
+    )
+    return json_response(200, {"type": _DISCORD_RESPONSE_DEFERRED_MESSAGE})
+
+
+def discord_worker_handler(
+    event: dict[str, Any],
+    context: Any = None,
+    *,
+    settings: Settings | None = None,
+    repo: HotdealRepository | None = None,
+    discord: Any | None = None,
+    chat_service: HotdealChatService | None = None,
+) -> dict[str, Any]:
+    """내부 비동기 처리 전용 Discord Worker Lambda (/ask, /brief 실행 후 Follow-up API 응답 갱신)."""
+    _ = context
+    cfg = settings or get_runtime_settings()
+    payload = event if isinstance(event, dict) else {}
+
+    command = str(payload.get("command") or "").strip().lower()
+    question = str(payload.get("question") or "").strip()[:MAX_DISCORD_QUESTION_LEN]
+    application_id = str(payload.get("application_id") or "").strip()
+    token = str(payload.get("token") or "").strip()
+
+    if not is_valid_interaction_target(application_id, token):
+        logger.warning("Ignoring Discord worker invocation with invalid target metadata.")
+        return {"ok": False, "command": command}
 
     active_repo = repo or get_lambda_repository(cfg)
     active_discord = discord or DiscordClient(cfg)
@@ -289,100 +386,3 @@ def _run_discord_async_command(
 
     sent = active_discord.edit_interaction_response(application_id, token, reply)
     return {"ok": sent, "command": command}
-
-
-def _dispatch_discord_command(
-    interaction: dict[str, Any],
-    context: Any,
-    *,
-    cfg: Settings,
-    repo: HotdealRepository | None,
-    discord: Any | None,
-    chat_service: HotdealChatService | None,
-    lambda_client: Any | None,
-) -> dict[str, Any]:
-    data = interaction.get("data") or {}
-    cmd_name = str(data.get("name") or "").strip().lower()
-
-    if cmd_name in ("help", "start"):
-        active_chat = chat_service or HotdealChatService(repo=repo or get_lambda_repository(cfg), settings=cfg)
-        return _discord_message_response(active_chat.handle_help())
-
-    if cmd_name not in ("ask", "brief"):
-        return _discord_message_response("지원하지 않는 명령어입니다. /help를 확인해 주세요.", ephemeral=True)
-
-    question = _extract_command_option(data, "question") if cmd_name == "ask" else ""
-    if cmd_name == "ask" and not question:
-        return _discord_message_response("질문 내용을 입력해 주세요.", ephemeral=True)
-
-    fn_name = getattr(context, "function_name", None) or os.getenv("AWS_LAMBDA_FUNCTION_NAME", "").strip()
-    application_id = str(interaction.get("application_id") or "").strip()
-    token = str(interaction.get("token") or "").strip()
-
-    if fn_name and application_id and token:
-        async_payload = {
-            "_discord_async": True,
-            "command": cmd_name,
-            "question": question,
-            "application_id": application_id,
-            "token": token,
-        }
-        lmb = lambda_client or get_aws_client("lambda", cfg.aws_region)
-        lmb.invoke(
-            FunctionName=fn_name,
-            InvocationType="Event",
-            Payload=json.dumps(async_payload, ensure_ascii=False).encode("utf-8"),
-        )
-        return json_response(200, {"type": _DISCORD_RESPONSE_DEFERRED_MESSAGE})
-
-    # 로컬 테스트 등 self-invoke 대상 함수명이 없을 때 동기 폴백
-    active_repo = repo or get_lambda_repository(cfg)
-    active_discord = discord or DiscordClient(cfg)
-    active_chat = chat_service or HotdealChatService(repo=active_repo, settings=cfg)
-    reply = active_chat.handle_brief(active_discord) if cmd_name == "brief" else active_chat.handle_question(question)
-    return _discord_message_response(reply)
-
-
-def discord_webhook_handler(
-    event: dict[str, Any],
-    context: Any = None,
-    *,
-    settings: Settings | None = None,
-    repo: HotdealRepository | None = None,
-    discord: Any | None = None,
-    chat_service: HotdealChatService | None = None,
-    public_key: str | None = None,
-    lambda_client: Any | None = None,
-) -> dict[str, Any]:
-    """API Gateway Discord Interactions Lambda (/ask, /brief, /help) + Self-Async-Invoke 후처리."""
-    cfg = settings or get_runtime_settings()
-
-    if isinstance(event, dict) and event.get("_discord_async"):
-        return _run_discord_async_command(
-            event,
-            cfg=cfg,
-            repo=repo,
-            discord=discord,
-            chat_service=chat_service,
-        )
-
-    expected_key = (public_key if public_key is not None else cfg.discord_public_key).strip()
-    interaction, err = _verify_and_parse_interaction(event, expected_key)
-    if err or interaction is None:
-        return err  # type: ignore[return-value]
-
-    interaction_type = int(interaction.get("type") or 0)
-    if interaction_type == _DISCORD_INTERACTION_PING:
-        return json_response(200, {"type": _DISCORD_RESPONSE_PONG})
-    if interaction_type != _DISCORD_INTERACTION_COMMAND:
-        return json_response(400, {"detail": "Unsupported interaction type"})
-
-    return _dispatch_discord_command(
-        interaction,
-        context,
-        cfg=cfg,
-        repo=repo,
-        discord=discord,
-        chat_service=chat_service,
-        lambda_client=lambda_client,
-    )

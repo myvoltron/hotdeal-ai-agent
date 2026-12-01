@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     # Discord
     discord_webhook_url: str = ""
     discord_public_key: str = ""
+    allowed_discord_guild_ids: str = ""
 
     # Briefing (임계치)
     briefing_threshold: int = 5

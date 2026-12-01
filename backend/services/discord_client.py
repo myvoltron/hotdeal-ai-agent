@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -14,6 +15,8 @@ from shared.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 MAX_DISCORD_TEXT_LEN = 1900
+MAX_DISCORD_QUESTION_LEN = 500
+SIGNATURE_MAX_AGE_SECONDS = 300
 SUPPRESS_EMBEDS_FLAG = 1 << 2  # 4: 링크 미리보기(임베드) 억제
 EPHEMERAL_FLAG = 1 << 6  # 64: 본인에게만 보이는 임시 응답
 DISCORD_API_BASE = "https://discord.com/api/v10"
@@ -32,15 +35,43 @@ def parse_webhook_urls(raw: str | None) -> list[str]:
     return urls
 
 
+def parse_guild_ids(raw: str | None) -> set[str]:
+    """쉼표 또는 줄바꿈으로 구분된 허용 Discord Guild(서버) ID 집합을 반환합니다."""
+    if not raw:
+        return set()
+    return {part.strip() for part in _WEBHOOK_SPLIT_RE.split(raw) if part.strip()}
+
+
+def is_valid_interaction_target(application_id: str, token: str) -> bool:
+    """Discord Interaction Follow-up URL에 사용될 application_id·token 형식을 검증합니다."""
+    app_id = (application_id or "").strip()
+    tok = (token or "").strip()
+    if not app_id.isdigit() or not tok:
+        return False
+    return "/" not in tok and ".." not in tok and not any(ch.isspace() for ch in tok)
+
+
 def verify_discord_signature(
     public_key_hex: str,
     signature_hex: str,
     timestamp: str,
     raw_body: str,
+    *,
+    now: float | None = None,
+    max_age_seconds: int = SIGNATURE_MAX_AGE_SECONDS,
 ) -> bool:
-    """Discord Interactions Ed25519 요청 서명을 검증합니다."""
+    """Discord Interactions Ed25519 요청 서명과 타임스탬프 신선도(기본 ±300초)를 검증합니다."""
     if not public_key_hex or not signature_hex or not timestamp:
         return False
+    try:
+        ts = int(timestamp.strip())
+    except ValueError:
+        return False
+
+    current_ts = time.time() if now is None else now
+    if abs(current_ts - ts) > max_age_seconds:
+        return False
+
     try:
         key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex.strip()))
         key.verify(bytes.fromhex(signature_hex.strip()), (timestamp + raw_body).encode("utf-8"))
@@ -88,6 +119,14 @@ class DiscordClient:
             payload["flags"] = SUPPRESS_EMBEDS_FLAG
         return payload
 
+    @staticmethod
+    def _log_request_error(target_label: str, exc: Exception) -> None:
+        """Webhook/Interaction 토큰이 포함된 URL이 로그에 남지 않도록 상태코드/예외명만 기록합니다."""
+        if isinstance(exc, httpx.HTTPStatusError):
+            logger.error("Failed to send Discord %s: status=%d", target_label, exc.response.status_code)
+        else:
+            logger.error("Failed to send Discord %s: error=%s", target_label, type(exc).__name__)
+
     def send_message(
         self,
         text: str,
@@ -118,7 +157,7 @@ class DiscordClient:
                         )
                         resp.raise_for_status()
                     except Exception as exc:
-                        logger.error("Failed to send Discord webhook #%d: %s", url_idx, exc)
+                        self._log_request_error(f"webhook #{url_idx}", exc)
                         url_ok = False
                 if url_ok:
                     any_succeeded = True
@@ -133,11 +172,15 @@ class DiscordClient:
         suppress_embeds: bool = True,
     ) -> bool:
         """Deferred Interaction(@original) 응답을 갱신하고 초과분은 Follow-up 메시지로 이어 보냅니다."""
+        if not is_valid_interaction_target(application_id, token):
+            logger.warning("Invalid Discord interaction target; skipping response edit.")
+            return False
+
         chunks = split_discord_chunks(text)
         if not chunks:
             return False
 
-        base_url = f"{DISCORD_API_BASE}/webhooks/{application_id}/{token}"
+        base_url = f"{DISCORD_API_BASE}/webhooks/{application_id.strip()}/{token.strip()}"
         ok = True
         with httpx.Client(timeout=15.0) as client:
             for idx, chunk in enumerate(chunks):
@@ -149,6 +192,6 @@ class DiscordClient:
                         resp = client.post(base_url, json=payload)
                     resp.raise_for_status()
                 except Exception as exc:
-                    logger.error("Failed to send Discord interaction response (part %d): %s", idx + 1, exc)
+                    self._log_request_error(f"interaction response (part {idx + 1})", exc)
                     ok = False
         return ok

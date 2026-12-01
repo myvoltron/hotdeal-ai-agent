@@ -17,6 +17,17 @@ logger = logging.getLogger(__name__)
 
 QA_MAX_RESULTS = 8
 
+HELP_MESSAGE = (
+    "**먹거리 핫딜 비서**\n\n"
+    "명령어\n"
+    "/ask <질문> - 현재/과거 할인 정보 질문하기\n"
+    "/brief - 즉시 브리핑 받기\n"
+    "/help - 사용법 보기\n\n"
+    "질문 예시\n"
+    "- /ask 오늘 쓸 수 있는 카페 할인 있어?\n"
+    "- /ask 최근에 뿌링클 얼마까지 떨어졌었어?"
+)
+
 QA_ACTIVE_SYSTEM_PROMPT = """너는 먹거리 할인 정보 전담 AI 비서야.
 제공된 [현재 진행 중인 할인 목록]만 보고 사용자의 질문에 해당하는 deal_id들을 JSON으로 선별해.
 
@@ -56,16 +67,7 @@ class HotdealChatService:
         self.gemini = GeminiClient(settings=self.settings, client=genai_client)
 
     def handle_help(self) -> str:
-        return (
-            "**먹거리 핫딜 비서**\n\n"
-            "명령어\n"
-            "/ask <질문> - 현재/과거 할인 정보 질문하기\n"
-            "/brief - 즉시 브리핑 받기\n"
-            "/help - 사용법 보기\n\n"
-            "질문 예시\n"
-            "- /ask 오늘 쓸 수 있는 카페 할인 있어?\n"
-            "- /ask 최근에 뿌링클 얼마까지 떨어졌었어?"
-        )
+        return HELP_MESSAGE
 
     def handle_brief(self, discord: DiscordClient) -> str:
         """수동 브리핑 트리거 (/brief) — 채널 Webhook으로 발송 후 결과 요약을 반환합니다."""
