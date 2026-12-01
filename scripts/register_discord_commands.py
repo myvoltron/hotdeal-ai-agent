@@ -27,6 +27,8 @@ COMMANDS: list[dict[str, object]] = [
     {
         "name": "ask",
         "description": "먹거리 할인 정보에 대해 AI 비서에게 질문합니다",
+        "contexts": [0],
+        "integration_types": [0],
         "options": [
             {
                 "name": "question",
@@ -39,10 +41,14 @@ COMMANDS: list[dict[str, object]] = [
     {
         "name": "brief",
         "description": "만료된 딜을 정리하고 미브리핑 신규 딜을 즉시 브리핑합니다",
+        "contexts": [0],
+        "integration_types": [0],
     },
     {
         "name": "help",
         "description": "사용 가능한 명령어와 질문 예시를 안내합니다",
+        "contexts": [0],
+        "integration_types": [0],
     },
 ]
 

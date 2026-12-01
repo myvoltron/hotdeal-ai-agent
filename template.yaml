@@ -7,6 +7,10 @@ Parameters:
     Type: String
     Default: ""
     Description: Discord Application Public Key (hex) for Interactions Ed25519 signature verification
+  AllowedDiscordGuildIds:
+    Type: String
+    Default: ""
+    Description: Comma-separated Discord Guild (server) IDs allowed to invoke slash commands (fail-closed)
   SsmParamPrefix:
     Type: String
     Default: "/hotdeal"
@@ -37,7 +41,6 @@ Globals:
         FILTER_RULES_TABLE: !Ref FilterRulesTable
         CRAWL_SOURCES_TABLE: !Ref CrawlSourcesTable
         SSM_PARAM_PREFIX: !Ref SsmParamPrefix
-        DISCORD_PUBLIC_KEY: !Ref DiscordPublicKey
 
 Resources:
   # ── DynamoDB (4 Tables, On-Demand) ─────────────────────────────────
@@ -181,6 +184,10 @@ Resources:
   # ── HTTP API Gateway & Lambda Functions ────────────────────────────
   HotdealHttpApi:
     Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
 
   IngestFunction:
     Type: AWS::Serverless::Function
@@ -203,12 +210,6 @@ Resources:
         - SQSSendMessagePolicy:
             QueueName: !GetAtt IngestQueue.QueueName
       Events:
-        Health:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref HotdealHttpApi
-            Path: /health
-            Method: GET
         Sources:
           Type: HttpApi
           Properties:
@@ -289,16 +290,19 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: backend.handlers.lambdas.discord_webhook_handler
-      Timeout: 60
+      Timeout: 10
+      Environment:
+        Variables:
+          SSM_PARAM_PREFIX: ""
+          DISCORD_PUBLIC_KEY: !Ref DiscordPublicKey
+          ALLOWED_DISCORD_GUILD_IDS: !Ref AllowedDiscordGuildIds
+          DISCORD_WORKER_FUNCTION_NAME: !Ref DiscordWorkerFunction
       Policies:
-        - !Ref SsmSecretsReadPolicy
-        - DynamoDBCrudPolicy:
-            TableName: !Ref DealsTable
         - Statement:
             - Effect: Allow
               Action:
                 - lambda:InvokeFunction
-              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-DiscordWebhookFunction-*"
+              Resource: !GetAtt DiscordWorkerFunction.Arn
       Events:
         DiscordInteractions:
           Type: HttpApi
@@ -306,6 +310,16 @@ Resources:
             ApiId: !Ref HotdealHttpApi
             Path: /discord/interactions
             Method: POST
+
+  DiscordWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: backend.handlers.lambdas.discord_worker_handler
+      Timeout: 60
+      Policies:
+        - !Ref SsmSecretsReadPolicy
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DealsTable
 
   CollectorFunction:
     Type: AWS::Serverless::Function

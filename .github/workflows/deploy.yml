@@ -95,6 +95,6 @@ jobs:
             --region "${AWS_REGION}" \
             --resolve-s3 \
             --capabilities CAPABILITY_IAM \
-            --parameter-overrides "DiscordPublicKey=${{ secrets.DISCORD_PUBLIC_KEY }}" \
+            --parameter-overrides "DiscordPublicKey=${{ secrets.DISCORD_PUBLIC_KEY }}" "AllowedDiscordGuildIds=${{ secrets.ALLOWED_DISCORD_GUILD_IDS }}" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset
