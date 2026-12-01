@@ -3,10 +3,10 @@ Transform: AWS::Serverless-2016-10-31
 Description: Hotdeal AI Agent - AWS Serverless Backend (DynamoDB, S3, SQS, API Gateway, Lambda, EventBridge)
 
 Parameters:
-  TelegramChatId:
+  DiscordPublicKey:
     Type: String
     Default: ""
-    Description: Telegram chat ID for personal briefings and bot allowlist
+    Description: Discord Application Public Key (hex) for Interactions Ed25519 signature verification
   SsmParamPrefix:
     Type: String
     Default: "/hotdeal"
@@ -37,7 +37,7 @@ Globals:
         FILTER_RULES_TABLE: !Ref FilterRulesTable
         CRAWL_SOURCES_TABLE: !Ref CrawlSourcesTable
         SSM_PARAM_PREFIX: !Ref SsmParamPrefix
-        TELEGRAM_CHAT_ID: !Ref TelegramChatId
+        DISCORD_PUBLIC_KEY: !Ref DiscordPublicKey
 
 Resources:
   # ── DynamoDB (4 Tables, On-Demand) ─────────────────────────────────
@@ -285,21 +285,26 @@ Resources:
             FlexibleTimeWindow:
               Mode: "OFF"
 
-  TelegramWebhookFunction:
+  DiscordWebhookFunction:
     Type: AWS::Serverless::Function
     Properties:
-      Handler: backend.handlers.lambdas.telegram_webhook_handler
+      Handler: backend.handlers.lambdas.discord_webhook_handler
       Timeout: 60
       Policies:
         - !Ref SsmSecretsReadPolicy
         - DynamoDBCrudPolicy:
             TableName: !Ref DealsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-DiscordWebhookFunction-*"
       Events:
-        TelegramWebhook:
+        DiscordInteractions:
           Type: HttpApi
           Properties:
             ApiId: !Ref HotdealHttpApi
-            Path: /telegram/webhook
+            Path: /discord/interactions
             Method: POST
 
   CollectorFunction:
@@ -339,9 +344,9 @@ Outputs:
   IngestUrl:
     Description: Local collector INGEST_API_URL
     Value: !Sub "https://${HotdealHttpApi}.execute-api.${AWS::Region}.amazonaws.com/ingest"
-  TelegramWebhookUrl:
-    Description: Telegram setWebhook target URL
-    Value: !Sub "https://${HotdealHttpApi}.execute-api.${AWS::Region}.amazonaws.com/telegram/webhook"
+  DiscordInteractionsUrl:
+    Description: Discord Interactions Endpoint URL
+    Value: !Sub "https://${HotdealHttpApi}.execute-api.${AWS::Region}.amazonaws.com/discord/interactions"
   CollectorFunctionName:
     Description: AWS Lambda collector function name for manual invocation
     Value: !Ref CollectorFunction

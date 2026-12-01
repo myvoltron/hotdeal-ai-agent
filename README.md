@@ -1,7 +1,7 @@
 # hotdeal-ai-agent
 
 먹거리 특화 할인 정보 어그리게이터 (**AWS Serverless + Local Edge Collector**).  
-로컬 Edge 수집기가 디시인사이드·네이버 카페를 병렬 수집해 AWS API Gateway로 전송하면, **Lambda + S3/SQS + DynamoDB + `gemini-2.5-flash-lite` + EventBridge + 텔레그램 Webhook**으로 정제·브리핑·Q&A를 처리합니다.
+디시인사이드·네이버 카페를 주기 수집하고 **Lambda + S3/SQS + DynamoDB + `gemini-2.5-flash-lite` + EventBridge + Discord Webhook / Interactions**로 정제·브리핑·슬래시 명령어 Q&A를 처리합니다.
 
 ## 아키텍처 요약
 
@@ -12,11 +12,11 @@
   * **Worker Lambda (SQS 트리거):**
     * **순수 블랙리스트 1차 필터 (0원):** ① 종료 말머리 → ② `filter_rules` 차단 규칙(`BLOCK_AUTHOR`·`BLOCK_TITLE`) → ③ 초단문 뻘글
     * **2차 멀티모달 정제 (`gemini-2.5-flash-lite`, `v1beta`, `thinking_budget=0`):** 1:1 대표 딜 추출, 배치/DB 중복 병합, 기존 글 반응지표 0원 갱신
-    * 미브리핑 `ACTIVE` 딜 **5건 이상** 도달 시 즉시 브리핑
-  * **Briefing Lambda (EventBridge Scheduler):** 매일 **09:00 / 12:00 / 17:00 KST** 만료 정리 + 정기 브리핑(신규 0건 생략)
-  * **Telegram Webhook Lambda (`POST /telegram/webhook`):** `chat_id` 허용 검증 + `/start`, `/brief`, Gemini Tool Calling Q&A(`get_active_deals`, `search_past_deals`)
+    * 미브리핑 `ACTIVE` 딜 **5건 이상** 도달 시 즉시 디스코드 Webhook 브리핑
+  * **Briefing Lambda (EventBridge Scheduler):** 매일 **09:00 / 12:00 / 17:00 KST** 만료 정리 + 정기 디스코드 Webhook 브리핑(신규 0건 생략)
+  * **Discord Webhook Lambda (`POST /discord/interactions`):** Ed25519 서명 검증 + `/ask`(Gemini `deal_id` 선별 + 코드 카드/링크 렌더링), `/brief`, `/help` 슬래시 명령어 (3초 제한 회피용 Deferred + Self-Async-Invoke 패턴)
 * **영구 DB (Amazon DynamoDB On-Demand — 4개 테이블):** `posts`, `deals`(+ `StatusExpiresIndex`), `crawl_sources`, `filter_rules`
-* **시크릿 (SSM Parameter Store `SecureString`):** `/hotdeal/{google-api-key,telegram-bot-token,ingest-api-key,telegram-webhook-secret}`
+* **시크릿 (SSM Parameter Store `SecureString`):** `/hotdeal/{google-api-key,discord-webhook-url,ingest-api-key}` (`discord-webhook-url`은 쉼표로 여러 서버·채널 Webhook URL을 동시 지정 가능)
 
 ## 개발 환경 및 AWS 배포
 
@@ -29,8 +29,12 @@ uv sync
 ### 2. AWS SAM 빌드 및 배포
 `make sam-build`는 `uv.lock`에서 백엔드 Layer(`deploy/aws/layer/`)와 수집기 전용 Layer(`deploy/aws/collector-layer/`)용 `requirements.txt`를 자동 추출한 뒤 `backend/`·`collector/`·`shared/`를 스테이징해 ARM64 컨테이너로 빌드합니다.
 ```bash
+# SSM Parameter Store에 디스코드 채널 Webhook URL 등록 (여러 서버/채널은 쉼표로 구분)
+aws ssm put-parameter --name /hotdeal/discord-webhook-url --type SecureString \
+  --value "https://discord.com/api/webhooks/..." --overwrite
+
 make sam-build
-sam deploy --guided   # 최초 배포 (이후에는 sam deploy)
+sam deploy --guided   # DiscordPublicKey 입력 (이후에는 sam deploy)
 
 # Collector Lambda 수동 1회 테스트 (디시/네이버 AWS IP 통과 여부 확인)
 aws lambda invoke --function-name <Outputs의 CollectorFunctionName> \
@@ -38,16 +42,18 @@ aws lambda invoke --function-name <Outputs의 CollectorFunctionName> \
   --payload '{"limit": 3, "dry_run": true}' /dev/stdout
 ```
 
-### 3. 초기 시드 및 텔레그램 Webhook 등록 (최초 1회)
+### 3. 초기 시드 및 디스코드 Interactions / 슬래시 명령어 설정 (최초 1회)
 ```bash
 # crawl_sources · filter_rules 기본 시드
 uv run python -c "from backend.db import create_repository; create_repository(init_db=False, seed_defaults=True)"
 
-# 텔레그램 Webhook 등록
-curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-  -d "url=<Outputs의 TelegramWebhookUrl>" \
-  -d "secret_token=<SSM /hotdeal/telegram-webhook-secret>"
+# 슬래시 명령어(/ask, /brief, /help) 등록 (개인 서버 guild-id 지정 시 즉시 반영)
+uv run python scripts/register_discord_commands.py \
+  --app-id <DISCORD_APP_ID> \
+  --bot-token <DISCORD_BOT_TOKEN> \
+  --guild-id <DISCORD_GUILD_ID>
 ```
+그다음 Discord Developer Portal → 앱 선택 → **General Information → Interactions Endpoint URL**에 SAM Outputs의 `DiscordInteractionsUrl`을 입력하고 저장합니다. (런타임 Lambda에는 Bot Token이 필요하지 않습니다.)
 
 ## 로컬 운영 CLI
 
