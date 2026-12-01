@@ -12,6 +12,7 @@ from google.genai import types
 
 from backend.db.repository import HotdealRepository
 from backend.services.briefing import run_threshold_briefing
+from backend.services.discord_client import DiscordClient
 from backend.services.formatting import (
     default_expires_at,
     format_deal_for_dedup,
@@ -19,7 +20,6 @@ from backend.services.formatting import (
 )
 from backend.services.gemini_client import GeminiClient
 from backend.services.prefilter import PrefilterService
-from backend.services.telegram_client import TelegramClient
 from shared.config import Settings, get_settings, now_kst
 from shared.domain import chunked, merge_candidate_records
 from shared.schemas import (
@@ -119,14 +119,14 @@ class DealRefinerService:
     def __init__(
         self,
         repo: HotdealRepository,
-        telegram: TelegramClient | None = None,
+        discord: DiscordClient | None = None,
         settings: Settings | None = None,
         genai_client: Any | None = None,
         dedup_chunk_size: int = DEDUP_CHUNK_SIZE,
     ):
         self.repo = repo
         self.settings = settings or get_settings()
-        self.telegram = telegram or TelegramClient(self.settings)
+        self.discord = discord or DiscordClient(self.settings)
         self.prefilter = PrefilterService(repo=self.repo)
         self.gemini = GeminiClient(settings=self.settings, client=genai_client)
         self.dedup_chunk_size = max(2, dedup_chunk_size)
@@ -397,7 +397,7 @@ class DealRefinerService:
             self.repo.upsert_post(prec.model_copy(update={"deal_id": post_to_deal_id.get(pid)}))
 
         if stats["created"] > 0:
-            run_threshold_briefing(self.repo, self.telegram, settings=self.settings, now=current_dt)
+            run_threshold_briefing(self.repo, self.discord, settings=self.settings, now=current_dt)
 
         stats["merged"] += in_batch_merges
         return {**stats, "deal_ids": final_deal_ids}

@@ -80,9 +80,9 @@ class Settings:
     gemini_model: str
     gemini_chat_model: str
 
-    # Telegram
-    telegram_bot_token: str
-    telegram_chat_id: int | None
+    # Discord
+    discord_webhook_url: str
+    discord_public_key: str
 
     # Briefing (임계치)
     briefing_threshold: int
@@ -93,7 +93,6 @@ def get_settings() -> Settings:
     """환경변수를 읽어 Settings 싱글톤을 반환합니다."""
     load_dotenv()
 
-    chat_id_raw = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_ADMIN_CHAT_ID")
     gemini_model = _env_str("GEMINI_MODEL", "gemini-2.5-flash-lite")
 
     return Settings(
@@ -107,7 +106,7 @@ def get_settings() -> Settings:
         google_api_key=_env_str("GOOGLE_API_KEY"),
         gemini_model=gemini_model,
         gemini_chat_model=_env_str("GEMINI_CHAT_MODEL") or gemini_model,
-        telegram_bot_token=_env_str("TELEGRAM_BOT_TOKEN"),
-        telegram_chat_id=_parse_optional_int(chat_id_raw),
+        discord_webhook_url=_env_str("DISCORD_WEBHOOK_URL"),
+        discord_public_key=_env_str("DISCORD_PUBLIC_KEY"),
         briefing_threshold=_env_int("BRIEFING_THRESHOLD", 5),
     )

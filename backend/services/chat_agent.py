@@ -1,44 +1,49 @@
-"""Track 3: 개인용 대화형 텔레그램 봇 서비스 (이모지 없음, HTML 형식, Gemini Tool Calling).
+"""Track 3: 디스코드 슬래시 명령어 봇 서비스 (Structured Output deal_id 선별 + 코드 카드 렌더링)."""
 
-주의: Python 3.14 + google-genai 자동 Tool Calling 호환을 위해
-`from __future__ import annotations`를 사용하지 않으며 도구 함수 인자는 순수 `str` 타입을 유지합니다.
-"""
+from __future__ import annotations
 
 import logging
 from typing import Any
 
 from backend.db.repository import HotdealRepository
 from backend.services.briefing import run_briefing
-from backend.services.formatting import format_deals_for_tool
+from backend.services.discord_client import DiscordClient
+from backend.services.formatting import format_deals_for_tool, format_qa_response
 from backend.services.gemini_client import GeminiClient
-from backend.services.telegram_client import TelegramClient
 from shared.config import Settings, get_settings, now_kst
+from shared.schemas import ChatDealSelection
 
 logger = logging.getLogger(__name__)
 
-CHAT_AGENT_SYSTEM_PROMPT = """너는 먹거리 할인 정보 전담 AI 비서야.
-사용자의 질문에 답할 때 절대 추측하지 말고 반드시 제공된 도구를 먼저 호출해 DynamoDB 데이터를 조회한 뒤 한국어로 답변해.
+QA_MAX_RESULTS = 8
 
-도구 선택 규칙:
-1. "지금 / 오늘 쓸 수 있는 / 현재 진행 중인 / 추천" 할인 질문
-   -> 반드시 get_active_deals 호출해 전체 유효 딜을 확인한 뒤 질문과 관련된 항목만 골라 답해.
-2. "예전에 얼마였어 / 역대 최저가 / 최근에 얼마까지 떨어졌어" 같은 과거 이력 질문
-   -> 반드시 search_past_deals 호출.
+QA_ACTIVE_SYSTEM_PROMPT = """너는 먹거리 할인 정보 전담 AI 비서야.
+제공된 [현재 진행 중인 할인 목록]만 보고 사용자의 질문에 해당하는 deal_id들을 JSON으로 선별해.
 
-출력 형식 규칙 (반드시 준수):
-- 이모지는 절대 사용하지 마.
-- 마크다운(**, *, [](...)) 대신 텔레그램 HTML 태그만 사용해
-  (<b>굵게</b>, <a href="URL">바로가기</a>, <a href="URL">원문</a>).
-- 담백하고 간결하게 핵심 3~6개만 추려 항목당 최대 2줄로 답해:
-  1. <b>[플랫폼] 상품명 · 가격</b>
-     마감시각 · 경과시간 · <a href="바로가기URL">바로가기</a> · <a href="원문URL">원문</a>
-- 없는 가격이나 종료 시각을 지어내지 마.
-- 도구를 호출했는데도 정말 결과가 없을 때만 '현재 조건에 맞는 할인 정보가 없습니다.'라고 담백하게 답해.
+필수 규칙:
+1. 목록에 없는 상품·가격·deal_id는 절대 지어내지 마. deal_ids에는 제공된 목록의 deal_id 문자열만 정확히 넣어.
+2. 사용자가 "지금 / 오늘 쓸 수 있는 / 현재 진행 중인 / 추천" 할인을 물으면:
+   - past_search_keyword는 null로 두고, 질문과 직접 관련된 deal_id를 관련도/인기순으로 최대 8개 골라.
+   - intro에는 담백한 한 줄 안내만 작성해 (예: "현재 진행 중인 카페 할인입니다.").
+   - 목록에 해당하는 딜이 없으면 deal_ids=[], intro="현재 조건에 맞는 할인 정보가 없습니다."로 반환해.
+3. 사용자가 "예전에 얼마였어 / 역대 최저가 / 최근에 얼마까지 떨어졌어"처럼 종료된 과거 이력까지 필요한 질문을 하면:
+   - past_search_keyword에 핵심 브랜드나 메뉴명 1개만 넣어 (예: "뿌링클", "메가커피", "BBQ").
+4. 이모지는 절대 사용하지 마. 링크나 딜 목록 텍스트는 시스템이 deal_ids로 자동 생성하니 intro에 쓰지 마.
+"""
+
+QA_PAST_SYSTEM_PROMPT = """너는 먹거리 할인 이력 분석 AI 비서야.
+제공된 [과거 포함 할인 이력 목록]만 보고 사용자의 질문에 답하는 한 줄 요약(intro)과 근거 deal_ids를 JSON으로 반환해.
+
+필수 규칙:
+1. 목록에 없는 가격이나 deal_id는 절대 추측하지 마.
+2. intro에는 최저가·최근 시세 등 핵심 답변만 이모지 없이 한 줄로 요약해.
+3. deal_ids에는 답변의 근거가 되는 deal_id를 최신/저가순으로 최대 8개 담아 (목록의 deal_id만 그대로 사용).
+4. past_search_keyword는 항상 null로 반환해.
 """
 
 
 class HotdealChatService:
-    """개인용 대화형 텔레그램 봇 서비스 (권한 검증 · 명령 라우팅 · Gemini Tool Calling)."""
+    """디스코드 슬래시 명령어 봇 서비스 (/ask, /brief, /help)."""
 
     def __init__(
         self,
@@ -50,70 +55,76 @@ class HotdealChatService:
         self.settings = settings or get_settings()
         self.gemini = GeminiClient(settings=self.settings, client=genai_client)
 
-    def dispatch_message(self, chat_id: int, text: str, telegram: TelegramClient) -> str:
-        """chat_id 허용 검증 후 /start, /brief, 자연어 질문을 처리해 회신합니다."""
-        cleaned = (text or "").strip()
-        if not cleaned:
-            return "ignored"
-
-        if self.settings.telegram_chat_id is not None and chat_id != self.settings.telegram_chat_id:
-            logger.warning("Ignoring Telegram message from unauthorized chat_id=%s", chat_id)
-            return "unauthorized_chat"
-
-        command = cleaned.split()[0].split("@")[0].lower() if cleaned.startswith("/") else ""
-        if command and command not in ("/start", "/brief"):
-            return "unknown_command"
-
-        try:
-            if command == "/start":
-                reply = self.handle_start()
-            elif command == "/brief":
-                reply = self.handle_brief(chat_id, telegram)
-            else:
-                reply = self.handle_question(cleaned)
-            telegram.send_message(chat_id, reply)
-            return "replied"
-        except Exception as exc:
-            logger.exception("Chat dispatch error (chat_id=%s): %s", chat_id, exc)
-            telegram.send_message(chat_id, "처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
-            return "error"
-
-    def handle_start(self) -> str:
+    def handle_help(self) -> str:
         return (
-            "<b>먹거리 핫딜 비서</b>\n\n"
+            "**먹거리 핫딜 비서**\n\n"
             "명령어\n"
-            "/brief - 즉시 브리핑 받기\n\n"
+            "/ask <질문> - 현재/과거 할인 정보 질문하기\n"
+            "/brief - 즉시 브리핑 받기\n"
+            "/help - 사용법 보기\n\n"
             "질문 예시\n"
-            "- 오늘 쓸 수 있는 카페 할인 있어?\n"
-            "- 최근에 뿌링클 얼마까지 떨어졌었어?"
+            "- /ask 오늘 쓸 수 있는 카페 할인 있어?\n"
+            "- /ask 최근에 뿌링클 얼마까지 떨어졌었어?"
         )
 
-    def handle_brief(self, chat_id: int, telegram: TelegramClient) -> str:
-        """수동 브리핑 트리거 (/brief) — 로컬 Polling 및 AWS Webhook 공용."""
-        result = run_briefing(self.repo, telegram, settings=self.settings, chat_id=chat_id)
+    def handle_brief(self, discord: DiscordClient) -> str:
+        """수동 브리핑 트리거 (/brief) — 채널 Webhook으로 발송 후 결과 요약을 반환합니다."""
+        result = run_briefing(self.repo, discord, settings=self.settings)
         return f"브리핑 완료: 만료정리 {result['expired']}건, 신규브리핑 {result['briefed_deals']}건"
 
+    @staticmethod
+    def _pick_deals(deal_ids: list[str], deals_by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        picked: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_id in deal_ids:
+            did = str(raw_id or "").strip()
+            if did and did not in seen and did in deals_by_id:
+                seen.add(did)
+                picked.append(deals_by_id[did])
+                if len(picked) >= QA_MAX_RESULTS:
+                    break
+        return picked
+
     def handle_question(self, question: str) -> str:
-        repo = self.repo
+        current = now_kst()
+        now_iso = current.isoformat(timespec="seconds")
 
-        def get_active_deals() -> str:
-            """현재 유효한(ACTIVE & 마감 전) 먹거리 할인 정보 전체를 조회합니다."""
-            deals = repo.get_active_deals(sort_by="popular", limit=50)
-            return format_deals_for_tool(deals, include_status=False)
+        active_deals = self.repo.get_active_deals(now_iso=now_iso, sort_by="popular", limit=50)
+        active_by_id = {str(d["deal_id"]): d for d in active_deals}
 
-        def search_past_deals(keyword: str) -> str:
-            """과거 종료(EXPIRED) 이력까지 포함해 특정 키워드의 할인/최저가 이력을 조회합니다.
-
-            Args:
-                keyword: 검색할 브랜드, 메뉴, 상품명 (예: 뿌링클, 메가커피, BBQ)
-            """
-            deals = repo.search_past_deals(keyword=keyword.strip(), limit=15)
-            return format_deals_for_tool(deals, include_status=True)
-
-        reply = self.gemini.generate_with_tools(
-            contents=f"현재 시각: {now_kst().isoformat(timespec='seconds')}\n사용자 질문: {question}",
-            system_instruction=CHAT_AGENT_SYSTEM_PROMPT,
-            tools=[get_active_deals, search_past_deals],
-            temperature=0.2,
+        selection = self.gemini.generate_structured(
+            contents=(
+                f"현재 시각: {now_iso}\n"
+                f"사용자 질문: {question}\n\n"
+                f"[현재 진행 중인 할인 목록]\n{format_deals_for_tool(active_deals, include_status=False)}"
+            ),
+            system_instruction=QA_ACTIVE_SYSTEM_PROMPT,
+            response_schema=ChatDealSelection,
+            log_tag="qa:active",
+            model=self.settings.gemini_chat_model,
         )
-        return reply or "답변을 생성하지 못했습니다."
+
+        past_kw = (selection.past_search_keyword or "").strip()
+        if past_kw:
+            past_deals = self.repo.search_past_deals(keyword=past_kw, limit=15)
+            if not past_deals:
+                return f"'{past_kw}' 관련 과거 할인 이력이 없습니다."
+
+            past_by_id = {str(d["deal_id"]): d for d in past_deals}
+            past_selection = self.gemini.generate_structured(
+                contents=(
+                    f"현재 시각: {now_iso}\n"
+                    f"사용자 질문: {question}\n\n"
+                    f"[과거 포함 할인 이력 목록 (검색어: {past_kw})]\n"
+                    f"{format_deals_for_tool(past_deals, include_status=True)}"
+                ),
+                system_instruction=QA_PAST_SYSTEM_PROMPT,
+                response_schema=ChatDealSelection,
+                log_tag=f"qa:past:{past_kw}",
+                model=self.settings.gemini_chat_model,
+            )
+            picked_past = self._pick_deals(past_selection.deal_ids, past_by_id)
+            return format_qa_response(past_selection.intro, picked_past, now=current, include_status=True)
+
+        picked_active = self._pick_deals(selection.deal_ids, active_by_id)
+        return format_qa_response(selection.intro, picked_active, now=current, include_status=False)

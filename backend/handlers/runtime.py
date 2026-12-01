@@ -20,9 +20,8 @@ logger = logging.getLogger(__name__)
 
 SSM_SECRET_MAP: dict[str, str] = {
     "GOOGLE_API_KEY": "google-api-key",
-    "TELEGRAM_BOT_TOKEN": "telegram-bot-token",
+    "DISCORD_WEBHOOK_URL": "discord-webhook-url",
     "INGEST_API_KEY": "ingest-api-key",
-    "TELEGRAM_WEBHOOK_SECRET": "telegram-webhook-secret",
 }
 
 _secrets_loaded: bool = False

@@ -7,7 +7,13 @@ from datetime import datetime
 
 from PIL import Image
 
-from backend.services.formatting import default_expires_at, format_briefing_messages, format_freshness
+from backend.services.discord_client import parse_webhook_urls, split_discord_chunks
+from backend.services.formatting import (
+    default_expires_at,
+    format_briefing_messages,
+    format_freshness,
+    format_qa_response,
+)
 from backend.services.prefilter import run_prefilter
 from collector.base import resize_image_to_base64
 from collector.dcinside import parse_dc_datetime
@@ -138,7 +144,7 @@ def test_format_freshness_today():
     assert fresh == "오늘 23:59 마감 · 2시간 전"
 
 
-def test_format_briefing_messages_html_pagination_and_no_emoji():
+def test_format_briefing_messages_markdown_pagination_and_no_emoji():
     now = datetime(2026, 11, 27, 14, 0, 0, tzinfo=KST)
     deal = {
         "brand_product": "메가커피 아메리카노 50% 할인",
@@ -153,21 +159,40 @@ def test_format_briefing_messages_html_pagination_and_no_emoji():
     single = format_briefing_messages([deal], now=now)
     assert len(single) == 1
     msg = single[0]
-    assert "<b>11/27 14:00 · 총 1건</b>" in msg
+    assert "**11/27 14:00 · 총 1건**" in msg
     assert "1,000원" in msg
     assert "(선착순)" in msg
-    assert '<a href="https://kakaopay.example/mega">바로가기</a>' in msg
-    assert '<a href="https://cafe.naver.com/ca-fe/cafes/1/articles/99">원문</a>' in msg
+    assert "[바로가기](<https://kakaopay.example/mega>)" in msg
+    assert "[원문](<https://cafe.naver.com/ca-fe/cafes/1/articles/99>)" in msg
+    assert "<b>" not in msg and "<a href=" not in msg
     assert "🔔" not in msg and "⏱" not in msg and "🔗" not in msg
 
-    # 18건 -> 15건 + 3건으로 2개 메시지 분할, 누락 없음
+    # 18건 -> 10건 + 8건으로 2개 메시지 분할, 누락 없음
     many = [{**deal, "brand_product": f"딜 {i}"} for i in range(1, 19)]
-    pages = format_briefing_messages(many, now=now, page_size=15)
+    pages = format_briefing_messages(many, now=now, page_size=10)
     assert len(pages) == 2
-    assert "<b>11/27 14:00 · 총 18건 (1/2)</b>" in pages[0]
-    assert "15. " in pages[0] and "16. " not in pages[0]
-    assert "<b>11/27 14:00 · 총 18건 (2/2)</b>" in pages[1]
-    assert "16. " in pages[1] and "18. " in pages[1]
+    assert "**11/27 14:00 · 총 18건 (1/2)**" in pages[0]
+    assert "10. " in pages[0] and "11. " not in pages[0]
+    assert "**11/27 14:00 · 총 18건 (2/2)**" in pages[1]
+    assert "11. " in pages[1] and "18. " in pages[1]
+
+    # 1,900자 초과 메시지 줄바꿈 기준 안전 분할
+    long_text = "\n".join(f"라인 {i}: " + ("가" * 100) for i in range(30))
+    chunks = split_discord_chunks(long_text, max_len=1900)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 1900 for c in chunks)
+
+    # 복수 Webhook URL 쉼표/줄바꿈 파싱 및 중복 제거
+    urls = parse_webhook_urls(" https://a.test/1 , https://b.test/2\nhttps://a.test/1 ")
+    assert urls == ["https://a.test/1", "https://b.test/2"]
+
+    # QA 카드 렌더링: 바로가기/원문 링크 및 과거 종료 뱃지 보장
+    expired_deal = {**deal, "status": "EXPIRED"}
+    qa_msg = format_qa_response("최근 카페 할인 이력입니다.", [expired_deal], now=now, include_status=True)
+    assert "**최근 카페 할인 이력입니다.**" in qa_msg
+    assert "(종료 · 선착순)" in qa_msg
+    assert "[바로가기](<https://kakaopay.example/mega>)" in qa_msg
+    assert "[원문](<https://cafe.naver.com/ca-fe/cafes/1/articles/99>)" in qa_msg
 
 
 def test_resize_image_to_base64_resizes_large_and_skips_tiny():

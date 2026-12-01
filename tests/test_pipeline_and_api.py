@@ -7,7 +7,6 @@ from dataclasses import replace
 from datetime import datetime
 
 import pytest
-from google.genai import types
 
 from backend.db import HotdealRepository
 from backend.db.client import get_dynamodb_resource
@@ -17,6 +16,7 @@ from backend.services.gemini_client import GeminiClient
 from backend.services.refiner import DealRefinerService
 from shared.config import KST, Settings, now_kst_iso
 from shared.schemas import (
+    ChatDealSelection,
     DbDedupMatch,
     DbDedupResult,
     DealRecord,
@@ -26,10 +26,10 @@ from shared.schemas import (
     RawPost,
     RefinedPostResult,
 )
-from tests.conftest import FakeGenAIClient, FakeTelegram
+from tests.conftest import FakeDiscord, FakeGenAIClient
 
 
-def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, telegram: FakeTelegram):
+def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, discord: FakeDiscord):
     now_iso = now_kst_iso()
     fake_ai = FakeGenAIClient(
         responses=[
@@ -76,7 +76,7 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, teleg
             DbDedupResult(matches=[DbDedupMatch(candidate_index=0, existing_deal_id="naver_cafe#225032")]),
         ]
     )
-    service = DealRefinerService(repo=repo, telegram=telegram, genai_client=fake_ai)
+    service = DealRefinerService(repo=repo, discord=discord, genai_client=fake_ai)
 
     chatter = RawPost(
         source="dc_chicken",
@@ -148,7 +148,7 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, teleg
     assert repo.get_post("dc_chicken#777")["deal_id"] == "naver_cafe#225032"
 
 
-def test_stage2_and_stage3_respect_chunk_size_cap(repo: HotdealRepository, telegram: FakeTelegram):
+def test_stage2_and_stage3_respect_chunk_size_cap(repo: HotdealRepository, discord: FakeDiscord):
     now_iso = now_kst_iso()
 
     # dedup_chunk_size=2 로 설정해 4개 후보가 2개씩 2청크로 분할 호출되는지 검증
@@ -169,7 +169,7 @@ def test_stage2_and_stage3_respect_chunk_size_cap(repo: HotdealRepository, teleg
             InBatchDedupResult(groups=[]),
         ]
     )
-    service = DealRefinerService(repo=repo, telegram=telegram, genai_client=fake_ai, dedup_chunk_size=2)
+    service = DealRefinerService(repo=repo, discord=discord, genai_client=fake_ai, dedup_chunk_size=2)
     posts = [
         RawPost(
             source="naver_cafe",
@@ -187,7 +187,7 @@ def test_stage2_and_stage3_respect_chunk_size_cap(repo: HotdealRepository, teleg
     assert len(fake_ai.calls) == 6
 
 
-def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, telegram: FakeTelegram):
+def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, discord: FakeDiscord):
     now_iso = now_kst_iso()
     fake_ai = FakeGenAIClient(
         responses=[
@@ -202,7 +202,7 @@ def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, telegram
             RefinedPostResult(is_deal=False),
         ]
     )
-    service = DealRefinerService(repo=repo, telegram=telegram, genai_client=fake_ai)
+    service = DealRefinerService(repo=repo, discord=discord, genai_client=fake_ai)
     roundup = RawPost(
         source="naver_cafe",
         source_post_id="225075",
@@ -229,7 +229,7 @@ def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, telegram
     assert repo.get_post("dc_chicken#999")["is_deal"] is False
 
 
-def test_track2_briefing_sorts_by_popularity_and_expires_overdue(repo: HotdealRepository, telegram: FakeTelegram):
+def test_track2_briefing_sorts_by_popularity_and_expires_overdue(repo: HotdealRepository, discord: FakeDiscord):
     repo.save_deal(
         DealRecord(
             deal_id="dc_chicken#old",
@@ -273,21 +273,21 @@ def test_track2_briefing_sorts_by_popularity_and_expires_overdue(repo: HotdealRe
         )
     )
 
-    res1 = run_briefing(repo, telegram)
+    res1 = run_briefing(repo, discord)
     assert res1 == {"expired": 1, "briefed_deals": 2, "sent": 1}
     assert repo.get_deal("dc_chicken#old")["status"] == "EXPIRED"
-    msg = telegram.sent[0][1]
-    assert msg.startswith("<b>") and "총 2건</b>" in msg
+    msg = discord.sent[0]
+    assert msg.startswith("**") and "총 2건**" in msg
     assert msg.index("배라 쿼터 9,900원") < msg.index("일반 카페 할인")
-    assert '<a href="https://toss.im/event/br">바로가기</a>' in msg
-    assert '<a href="https://example.com/hot">원문</a>' in msg
+    assert "[바로가기](<https://toss.im/event/br>)" in msg
+    assert "[원문](<https://example.com/hot>)" in msg
     assert "👍" not in msg and "📂" not in msg and "🍽" not in msg
 
-    res2 = run_briefing(repo, telegram)
+    res2 = run_briefing(repo, discord)
     assert res2 == {"expired": 0, "briefed_deals": 0, "sent": 0}
 
 
-def test_briefing_sends_all_deals_across_multiple_pages(repo: HotdealRepository, telegram: FakeTelegram):
+def test_briefing_sends_all_deals_across_multiple_pages(repo: HotdealRepository, discord: FakeDiscord):
     for i in range(1, 19):
         repo.save_deal(
             DealRecord(
@@ -302,17 +302,17 @@ def test_briefing_sends_all_deals_across_multiple_pages(repo: HotdealRepository,
             )
         )
 
-    res = run_briefing(repo, telegram)
+    res = run_briefing(repo, discord)
     assert res == {"expired": 0, "briefed_deals": 18, "sent": 1}
-    assert len(telegram.sent) == 2
-    assert "총 18건 (1/2)" in telegram.sent[0][1]
-    assert "총 18건 (2/2)" in telegram.sent[1][1]
+    assert len(discord.sent) == 2
+    assert "총 18건 (1/2)" in discord.sent[0]
+    assert "총 18건 (2/2)" in discord.sent[1]
     assert repo.get_active_deals(only_unbriefed=True) == []
 
 
-def test_track3_chat_commands_and_tool_calling(
+def test_track3_chat_commands_and_id_selection_rendering(
     repo: HotdealRepository,
-    telegram: FakeTelegram,
+    discord: FakeDiscord,
     test_settings: Settings,
 ):
     repo.save_deal(
@@ -322,6 +322,7 @@ def test_track3_chat_commands_and_tool_calling(
             brand_product="배스킨라빈스 쿼터 9,900원",
             platform="토스페이",
             effective_price_krw=9900,
+            action_url="https://toss.im/event/br1",
             posted_at="2026-11-28T10:00:00+09:00",
             expires_at="2099-12-31T23:59:59+09:00",
             post_url="https://example.com/br1",
@@ -329,33 +330,60 @@ def test_track3_chat_commands_and_tool_calling(
             updated_at="2026-11-28T10:00:00+09:00",
         )
     )
-    fake_ai = FakeGenAIClient(text_reply="현재 메가커피 1천원 딜이 있습니다.")
+    repo.save_deal(
+        DealRecord(
+            deal_id="dc_chicken#past1",
+            status="EXPIRED",
+            brand_product="BHC 뿌링클 13,500원",
+            platform="요기요",
+            effective_price_krw=13500,
+            posted_at="2026-11-20T10:00:00+09:00",
+            expires_at="2026-11-20T22:00:00+09:00",
+            post_url="https://example.com/past1",
+            created_at="2026-11-20T10:00:00+09:00",
+            updated_at="2026-11-20T10:00:00+09:00",
+        )
+    )
+    fake_ai = FakeGenAIClient(
+        responses=[
+            # 1) 현재 할인 질문 -> 1회 호출, 환각 ID(ghost#999)는 자동 무시, 링크는 코드가 조립
+            ChatDealSelection(
+                intro="현재 진행 중인 배스킨라빈스 할인입니다.",
+                deal_ids=["naver_cafe#br1", "ghost#999"],
+            ),
+            # 2) 과거 최저가 질문 -> past_search_keyword 반환 후 2차 요약
+            ChatDealSelection(past_search_keyword="뿌링클"),
+            ChatDealSelection(
+                intro="최근 뿌링클 최저가는 요기요 13,500원이었습니다.",
+                deal_ids=["dc_chicken#past1"],
+            ),
+        ]
+    )
     chat = HotdealChatService(repo=repo, settings=test_settings, genai_client=fake_ai)
 
-    assert "먹거리 핫딜 비서" in chat.handle_start()
+    assert "먹거리 핫딜 비서" in chat.handle_help()
 
-    brief_reply = chat.handle_brief(100, telegram)
+    brief_reply = chat.handle_brief(discord)
     assert "신규브리핑 1건" in brief_reply
-    assert len(telegram.sent) == 1
+    assert len(discord.sent) == 1
 
-    ans = chat.handle_question("배라 할인 있어?")
-    assert "메가커피" in ans
+    ans_active = chat.handle_question("배라 할인 있어?")
+    assert "**현재 진행 중인 배스킨라빈스 할인입니다.**" in ans_active
+    assert "[바로가기](<https://toss.im/event/br1>)" in ans_active
+    assert "[원문](<https://example.com/br1>)" in ans_active
+    assert "ghost#999" not in ans_active
     assert len(fake_ai.calls) == 1
 
-    # Python 3.14 + google-genai 자동 Tool Calling 스키마 호환성 및 동의어/폴백 조회 회귀 검증
-    tools = fake_ai.calls[0]["config"].tools
-    tool_map = {}
-    for fn in tools:
-        decl = types.FunctionDeclaration.from_callable_with_api_option(callable=fn, api_option="GEMINI_API")
-        tool_map[decl.name] = fn
-    assert set(tool_map) == {"get_active_deals", "search_past_deals"}
-    assert "배스킨라빈스" in tool_map["get_active_deals"]()
-    assert "배스킨라빈스" in tool_map["search_past_deals"](keyword="배스킨라빈스")
+    ans_past = chat.handle_question("최근에 뿌링클 얼마까지 떨어졌었어?")
+    assert "13,500원" in ans_past
+    assert "(종료)" in ans_past
+    assert "[원문](<https://example.com/past1>)" in ans_past
+    assert len(fake_ai.calls) == 3
 
 
 def test_threshold_briefing(
     repo: HotdealRepository,
-    telegram: FakeTelegram,
+    discord: FakeDiscord,
     test_settings: Settings,
 ):
     cfg = replace(test_settings, briefing_threshold=3)
@@ -374,8 +402,8 @@ def test_threshold_briefing(
             )
         )
 
-    assert run_threshold_briefing(repo, telegram, settings=cfg, now=datetime(2026, 11, 28, 14, 0, tzinfo=KST)) is None
-    assert len(telegram.sent) == 0
+    assert run_threshold_briefing(repo, discord, settings=cfg, now=datetime(2026, 11, 28, 14, 0, tzinfo=KST)) is None
+    assert len(discord.sent) == 0
 
     repo.save_deal(
         DealRecord(
@@ -390,11 +418,11 @@ def test_threshold_briefing(
         )
     )
 
-    res = run_threshold_briefing(repo, telegram, settings=cfg, now=datetime(2026, 11, 28, 1, 0, tzinfo=KST))
+    res = run_threshold_briefing(repo, discord, settings=cfg, now=datetime(2026, 11, 28, 1, 0, tzinfo=KST))
     assert res == {"expired": 0, "briefed_deals": 3, "sent": 1}
-    assert len(telegram.sent) == 1
+    assert len(discord.sent) == 1
 
-    res_slot = run_briefing(repo, telegram, settings=cfg, now=datetime(2026, 11, 28, 17, 0, tzinfo=KST))
+    res_slot = run_briefing(repo, discord, settings=cfg, now=datetime(2026, 11, 28, 17, 0, tzinfo=KST))
     assert res_slot == {"expired": 0, "briefed_deals": 0, "sent": 0}
 
 

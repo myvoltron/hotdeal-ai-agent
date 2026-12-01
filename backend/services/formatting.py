@@ -1,8 +1,7 @@
-"""텔레그램 HTML 포맷터 (이모지 없음, 담백한 2줄/항목 카드, 인라인 하이퍼링크) 및 LLM 컨텍스트 포맷터."""
+"""디스코드 마크다운 포맷터 (이모지 없음, 담백한 2줄/항목 카드, 인라인 하이퍼링크) 및 LLM 컨텍스트 포맷터."""
 
 from __future__ import annotations
 
-import html
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
@@ -23,6 +22,7 @@ __all__ = [
     "format_deals_for_tool",
     "format_freshness",
     "format_price",
+    "format_qa_response",
     "parse_iso_kst",
 ]
 
@@ -72,12 +72,14 @@ def format_freshness(posted_at_iso: str | None, expires_at_iso: str | None, now:
     return f"{exp_str} · {reg_str}"
 
 
-def _esc(text: Any) -> str:
-    return html.escape(str(text or ""), quote=True)
+def _md_link(label: str, url: str) -> str:
+    """디스코드 마크다운 링크 (<URL> 감싸기로 링크 미리보기 억제)."""
+    safe_url = url.strip().replace(" ", "%20").replace("<", "").replace(">", "")
+    return f"[{label}](<{safe_url}>)"
 
 
-def _format_deal_headline(deal: Mapping[str, Any]) -> str:
-    """1행: <b>[플랫폼] 상품명 · 가격</b> (유형) — 중복 플랫폼/가격 표기 자동 정리."""
+def _format_deal_headline(deal: Mapping[str, Any], *, include_expired_badge: bool = False) -> str:
+    """1행: **[플랫폼] 상품명 · 가격** (유형) — 중복 플랫폼/가격 표기 자동 정리."""
     name = str(deal.get("brand_product") or deal.get("title") or "할인 정보").strip()
     platform = str(deal.get("platform") or "").strip()
     if platform and not name.lower().startswith(platform.lower()) and f"[{platform}]" not in name:
@@ -89,29 +91,34 @@ def _format_deal_headline(deal: Mapping[str, Any]) -> str:
     if price and price not in title_part:
         title_part = f"{title_part} · {price}"
 
+    badges: list[str] = []
+    if include_expired_badge and str(deal.get("status") or "").upper() == "EXPIRED":
+        badges.append("종료")
     short_type = _SHORT_DEAL_TYPES.get(str(deal.get("deal_type") or "").strip(), "")
-    type_suffix = f" ({_esc(short_type)})" if short_type else ""
-    return f"<b>{_esc(title_part)}</b>{type_suffix}"
+    if short_type:
+        badges.append(short_type)
+    suffix = f" ({' · '.join(badges)})" if badges else ""
+    return f"**{title_part}**{suffix}"
 
 
 def _format_deal_meta_line(deal: Mapping[str, Any], now: datetime | None = None) -> str:
-    """2행: 마감 · 경과시간 · 바로가기 · 원문 (HTML 인라인 링크)."""
-    parts = [_esc(format_freshness(deal.get("posted_at"), deal.get("expires_at"), now=now))]
+    """2행: 마감 · 경과시간 · 바로가기 · 원문 (디스코드 마크다운 인라인 링크)."""
+    parts = [format_freshness(deal.get("posted_at"), deal.get("expires_at"), now=now)]
     action_url = str(deal.get("action_url") or "").strip()
     post_url = str(deal.get("post_url") or "").strip()
     if action_url:
-        parts.append(f'<a href="{_esc(action_url)}">바로가기</a>')
+        parts.append(_md_link("바로가기", action_url))
     if post_url:
-        parts.append(f'<a href="{_esc(post_url)}">원문</a>')
+        parts.append(_md_link("원문", post_url))
     return " · ".join(parts)
 
 
 def format_briefing_messages(
     deals: list[dict[str, Any]],
     now: datetime | None = None,
-    page_size: int = 15,
+    page_size: int = 10,
 ) -> list[str]:
-    """Track 2 브리핑 메시지 목록 (HTML, 이모지 없음, page_size 단위로 분할해 전건 발송)."""
+    """Track 2 브리핑 메시지 목록 (디스코드 마크다운, 이모지 없음, page_size 단위로 분할해 전건 발송)."""
     if not deals:
         return []
     current = now or now_kst()
@@ -124,7 +131,7 @@ def format_briefing_messages(
     for page_idx, chunk in enumerate(pages):
         start = page_idx * size
         page_suffix = f" ({page_idx + 1}/{total_pages})" if total_pages > 1 else ""
-        lines = [f"<b>{current.strftime('%m/%d %H:%M')} · 총 {total}건{page_suffix}</b>", ""]
+        lines = [f"**{current.strftime('%m/%d %H:%M')} · 총 {total}건{page_suffix}**", ""]
         for idx, deal in enumerate(chunk, start=start + 1):
             lines.append(f"{idx}. {_format_deal_headline(deal)}")
             lines.append(f"   {_format_deal_meta_line(deal, now=current)}")
@@ -146,24 +153,46 @@ def format_deal_for_dedup(label: str, deal: Mapping[str, Any], *, include_meta: 
     return f"{label} {name} | 플랫폼: {platform} | {price}{meta} | 요약: {deal.get('summary_ko', '')}"
 
 
-def format_deals_for_tool(deals: list[dict[str, Any]], *, include_status: bool = False) -> str:
-    """Track 3 챗봇 도구(get_active_deals / search_past_deals) 반환용 구조화 텍스트."""
+def format_qa_response(
+    intro: str,
+    deals: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    include_status: bool = False,
+) -> str:
+    """Track 3 QA 응답 포맷터 (한 줄 안내 + DB 원본 기반 2줄 카드·링크 결정론적 렌더링)."""
+    header = (intro or "").strip()
     if not deals:
-        return "조회된 할인 정보가 없습니다."
+        return header or "현재 조건에 맞는 할인 정보가 없습니다."
+
+    current = now or now_kst()
+    lines: list[str] = []
+    if header:
+        lines.extend([f"**{header}**", ""])
+    for idx, deal in enumerate(deals, start=1):
+        lines.append(f"{idx}. {_format_deal_headline(deal, include_expired_badge=include_status)}")
+        lines.append(f"   {_format_deal_meta_line(deal, now=current)}")
+    return "\n".join(lines)
+
+
+def format_deals_for_tool(deals: list[dict[str, Any]], *, include_status: bool = False) -> str:
+    """Track 3 QA 선별 프롬프트용 구조화 목록 (각 항목에 deal_id 포함, 링크는 코드가 후처리 조립)."""
+    if not deals:
+        return "(조회된 할인 정보 없음)"
     current = now_kst()
     lines: list[str] = []
     for d in deals:
+        deal_id = str(d.get("deal_id") or "")
         name = d.get("brand_product") or d.get("title") or "할인 정보"
         platform = f"[{d['platform']}] " if d.get("platform") else ""
         deal_type = d.get("deal_type") or "확정할인"
-        price = format_price(d.get("effective_price_krw")) or "가격 정보 없음"
+        price = format_price(d.get("effective_price_krw")) or "가격미상"
         status_tag = f"[{d.get('status')}] " if include_status else ""
         freshness = format_freshness(d.get("posted_at"), d.get("expires_at"), now=current)
         conditions = ", ".join(d.get("conditions") or [])
-        action_part = f" | 바로가기URL: {d['action_url']}" if d.get("action_url") else ""
         lines.append(
-            f"- {status_tag}{platform}{name} ({deal_type}) | "
+            f"- {deal_id} | {status_tag}{platform}{name} ({deal_type}) | "
             f"체감가: {price} | 조건: {conditions or '없음'} | "
-            f"요약: {d.get('summary_ko', '')} | {freshness}{action_part} | 원문URL: {d.get('post_url', '')}"
+            f"요약: {d.get('summary_ko', '')} | {freshness}"
         )
     return "\n".join(lines)

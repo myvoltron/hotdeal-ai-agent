@@ -1,4 +1,4 @@
-"""공용 pytest 픽스처 (moto DynamoDB 기반 실제 HotdealRepository + FakeTelegram/FakeGenAIClient)."""
+"""공용 pytest 픽스처 (moto DynamoDB 기반 실제 HotdealRepository + FakeDiscord/FakeGenAIClient)."""
 
 from __future__ import annotations
 
@@ -13,18 +13,32 @@ from backend.db import HotdealRepository, create_repository
 from shared.config import Settings, get_settings
 
 
-class FakeTelegram:
+class FakeDiscord:
     def __init__(self) -> None:
-        self.sent: list[tuple[int, str]] = []
+        self.sent: list[str] = []
+        self.edited: list[tuple[str, str, str]] = []
 
     def send_message(
         self,
-        chat_id: int,
         text: str,
-        disable_web_page_preview: bool = True,
-        parse_mode: str | None = "HTML",
+        *,
+        webhook_url: str | None = None,
+        suppress_embeds: bool = True,
     ) -> bool:
-        self.sent.append((chat_id, text))
+        _ = (webhook_url, suppress_embeds)
+        self.sent.append(text)
+        return True
+
+    def edit_interaction_response(
+        self,
+        application_id: str,
+        token: str,
+        text: str,
+        *,
+        suppress_embeds: bool = True,
+    ) -> bool:
+        _ = suppress_embeds
+        self.edited.append((application_id, token, text))
         return True
 
 
@@ -47,7 +61,7 @@ def test_settings() -> Settings:
         get_settings(),
         aws_region="ap-northeast-2",
         ingest_api_key="test-key",
-        telegram_chat_id=100,
+        discord_webhook_url="https://discord.com/api/webhooks/test/token",
     )
 
 
@@ -62,5 +76,5 @@ def repo(test_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> HotdealRep
 
 
 @pytest.fixture
-def telegram() -> FakeTelegram:
-    return FakeTelegram()
+def discord() -> FakeDiscord:
+    return FakeDiscord()

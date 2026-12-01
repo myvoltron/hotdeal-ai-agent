@@ -1,4 +1,4 @@
-"""AWS Lambda 진입점 4종 (Ingest API · SQS Worker · EventBridge Briefing · Telegram Webhook)."""
+"""AWS Lambda 진입점 4종 (Ingest API · SQS Worker · EventBridge Briefing · Discord Interactions)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import hmac
 import json
 import logging
 import os
-from typing import Any, TypeVar
+from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from backend.db import HotdealRepository
 from backend.handlers.runtime import (
@@ -19,12 +19,16 @@ from backend.handlers.runtime import (
     get_lambda_repository,
     get_runtime_settings,
     json_response,
-    resolve_ingest_storage,
 )
 from backend.services.briefing import run_briefing
 from backend.services.chat_agent import HotdealChatService
+from backend.services.discord_client import (
+    EPHEMERAL_FLAG,
+    SUPPRESS_EMBEDS_FLAG,
+    DiscordClient,
+    verify_discord_signature,
+)
 from backend.services.refiner import DealRefinerService
-from backend.services.telegram_client import TelegramClient
 from shared.config import Settings
 from shared.schemas import (
     CrawlSourceConfig,
@@ -39,7 +43,11 @@ from shared.schemas import (
 
 logger = logging.getLogger(__name__)
 
-ModelT = TypeVar("ModelT", bound=BaseModel)
+_DISCORD_INTERACTION_PING = 1
+_DISCORD_INTERACTION_COMMAND = 2
+_DISCORD_RESPONSE_PONG = 1
+_DISCORD_RESPONSE_CHANNEL_MESSAGE = 4
+_DISCORD_RESPONSE_DEFERRED_MESSAGE = 5
 
 
 def _extract_route(event: dict[str, Any]) -> tuple[str, str]:
@@ -49,76 +57,16 @@ def _extract_route(event: dict[str, Any]) -> tuple[str, str]:
     return method, "/" + raw_path.strip("/")
 
 
-def _parse_json_body(event: dict[str, Any], model_cls: type[ModelT]) -> tuple[ModelT | None, dict[str, Any] | None]:
-    try:
-        return model_cls.model_validate_json(decode_event_body(event) or "{}"), None
-    except ValidationError as exc:
-        return None, json_response(422, {"detail": exc.errors()})
+def _discord_message_response(content: str, *, ephemeral: bool = False) -> dict[str, Any]:
+    flags = EPHEMERAL_FLAG if ephemeral else SUPPRESS_EMBEDS_FLAG
+    return json_response(200, {"type": _DISCORD_RESPONSE_CHANNEL_MESSAGE, "data": {"content": content, "flags": flags}})
 
 
-def _handle_sources(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
-    query = event.get("queryStringParameters") or {}
-    include_disabled = str(query.get("include_disabled", "")).lower() in ("1", "true", "yes")
-    rows = repo.list_crawl_sources(enabled_only=not include_disabled)
-    return json_response(200, [CrawlSourceConfig.model_validate(r).model_dump() for r in rows])
-
-
-def _handle_checkpoint(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
-    cp, err = _parse_json_body(event, SourceSyncCheckpointRequest)
-    if err or cp is None:
-        return err  # type: ignore[return-value]
-    repo.update_crawl_source_checkpoint(cp.source_id, cp.synced_through_at)
-    return json_response(200, {"status": "ok", "source_id": cp.source_id, "synced_through_at": cp.synced_through_at})
-
-
-def _handle_posts_status(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
-    req, err = _parse_json_body(event, PostStatusRequest)
-    if err or req is None:
-        return err  # type: ignore[return-value]
-    raw_statuses = repo.get_posts_status(req.post_ids)
-    statuses = {pid: PostStatusItem.model_validate(data) for pid, data in raw_statuses.items()}
-    return json_response(200, PostStatusResponse(statuses=statuses).model_dump())
-
-
-def _handle_posts_metrics(event: dict[str, Any], repo: HotdealRepository) -> dict[str, Any]:
-    metrics_req, err = _parse_json_body(event, PostMetricsBatchRequest)
-    if err or metrics_req is None:
-        return err  # type: ignore[return-value]
-    updated = repo.refresh_posts_metrics(metrics_req.updates)
-    return json_response(200, {"updated": updated})
-
-
-def _handle_ingest(
-    event: dict[str, Any],
-    cfg: Settings,
-    *,
-    s3_client: Any | None,
-    sqs_client: Any | None,
-    bucket_name: str | None,
-    queue_url: str | None,
-) -> dict[str, Any]:
-    payload, err = _parse_json_body(event, IngestBatchRequest)
-    if err or payload is None:
-        return err  # type: ignore[return-value]
-
-    queued_ids = [post.post_id for post in payload.posts]
-    if payload.posts:
-        target_bucket, target_queue = resolve_ingest_storage(bucket_name, queue_url)
-        if not target_bucket or not target_queue:
-            logger.error("INGEST_BUCKET_NAME or INGEST_QUEUE_URL is not configured.")
-            return json_response(500, {"detail": "Ingest queue storage is not configured"})
-
-        key = enqueue_ingest_batch(
-            payload,
-            bucket=target_bucket,
-            queue_url=target_queue,
-            region=cfg.aws_region,
-            s3_client=s3_client,
-            sqs_client=sqs_client,
-        )
-        logger.info("Enqueued %d post(s) via s3://%s/%s", len(queued_ids), target_bucket, key)
-
-    return json_response(202, IngestBatchResponse(accepted=len(queued_ids), queued_ids=queued_ids).model_dump())
+def _extract_command_option(data: dict[str, Any], name: str) -> str:
+    for opt in data.get("options") or []:
+        if isinstance(opt, dict) and str(opt.get("name") or "") == name:
+            return str(opt.get("value") or "").strip()
+    return ""
 
 
 def ingest_handler(
@@ -146,25 +94,69 @@ def ingest_handler(
     if not hmac.compare_digest(get_header(event, "X-API-Key"), cfg.ingest_api_key):
         return json_response(401, {"detail": "Invalid API Key"})
 
-    if method == "POST" and path.endswith("/ingest"):
-        return _handle_ingest(
-            event,
-            cfg,
-            s3_client=s3_client,
-            sqs_client=sqs_client,
-            bucket_name=bucket_name,
-            queue_url=queue_url,
+    if method == "GET" and path.endswith("/sources"):
+        query = event.get("queryStringParameters") or {}
+        include_disabled = str(query.get("include_disabled", "")).lower() in ("1", "true", "yes")
+        active_repo = repo or get_lambda_repository(cfg)
+        rows = active_repo.list_crawl_sources(enabled_only=not include_disabled)
+        return json_response(200, [CrawlSourceConfig.model_validate(r).model_dump() for r in rows])
+
+    if method == "POST" and path.endswith("/sources/checkpoint"):
+        try:
+            cp = SourceSyncCheckpointRequest.model_validate_json(decode_event_body(event) or "{}")
+        except ValidationError as exc:
+            return json_response(422, {"detail": exc.errors()})
+        active_repo = repo or get_lambda_repository(cfg)
+        active_repo.update_crawl_source_checkpoint(cp.source_id, cp.synced_through_at)
+        return json_response(
+            200,
+            {"status": "ok", "source_id": cp.source_id, "synced_through_at": cp.synced_through_at},
         )
 
-    repo_routes = (
-        ("GET", "/sources", _handle_sources),
-        ("POST", "/sources/checkpoint", _handle_checkpoint),
-        ("POST", "/posts/status", _handle_posts_status),
-        ("POST", "/posts/metrics", _handle_posts_metrics),
-    )
-    for route_method, suffix, handler in repo_routes:
-        if method == route_method and path.endswith(suffix):
-            return handler(event, repo or get_lambda_repository(cfg))
+    if method == "POST" and path.endswith("/posts/status"):
+        try:
+            req = PostStatusRequest.model_validate_json(decode_event_body(event) or "{}")
+        except ValidationError as exc:
+            return json_response(422, {"detail": exc.errors()})
+        active_repo = repo or get_lambda_repository(cfg)
+        raw_statuses = active_repo.get_posts_status(req.post_ids)
+        statuses = {pid: PostStatusItem.model_validate(data) for pid, data in raw_statuses.items()}
+        return json_response(200, PostStatusResponse(statuses=statuses).model_dump())
+
+    if method == "POST" and path.endswith("/posts/metrics"):
+        try:
+            metrics_req = PostMetricsBatchRequest.model_validate_json(decode_event_body(event) or "{}")
+        except ValidationError as exc:
+            return json_response(422, {"detail": exc.errors()})
+        active_repo = repo or get_lambda_repository(cfg)
+        updated = active_repo.refresh_posts_metrics(metrics_req.updates)
+        return json_response(200, {"updated": updated})
+
+    if method == "POST" and path.endswith("/ingest"):
+        try:
+            payload = IngestBatchRequest.model_validate_json(decode_event_body(event) or "{}")
+        except ValidationError as exc:
+            return json_response(422, {"detail": exc.errors()})
+
+        queued_ids = [post.post_id for post in payload.posts]
+        if payload.posts:
+            target_bucket = bucket_name if bucket_name is not None else os.getenv("INGEST_BUCKET_NAME", "").strip()
+            target_queue = queue_url if queue_url is not None else os.getenv("INGEST_QUEUE_URL", "").strip()
+            if not target_bucket or not target_queue:
+                logger.error("INGEST_BUCKET_NAME or INGEST_QUEUE_URL is not configured.")
+                return json_response(500, {"detail": "Ingest queue storage is not configured"})
+
+            key = enqueue_ingest_batch(
+                payload,
+                bucket=target_bucket,
+                queue_url=target_queue,
+                region=cfg.aws_region,
+                s3_client=s3_client,
+                sqs_client=sqs_client,
+            )
+            logger.info("Enqueued %d post(s) via s3://%s/%s", len(queued_ids), target_bucket, key)
+
+        return json_response(202, IngestBatchResponse(accepted=len(queued_ids), queued_ids=queued_ids).model_dump())
 
     return json_response(404, {"detail": "Not Found"})
 
@@ -181,7 +173,7 @@ def worker_handler(
     """SQS 트리거 정제 워커 Lambda (S3 Claim-Check 로드 -> DealRefinerService.process_batch)."""
     cfg = settings or get_runtime_settings()
     active_repo = repo or get_lambda_repository(cfg)
-    active_refiner = refiner or DealRefinerService(repo=active_repo, telegram=TelegramClient(cfg), settings=cfg)
+    active_refiner = refiner or DealRefinerService(repo=active_repo, discord=DiscordClient(cfg), settings=cfg)
     s3 = s3_client or get_aws_client("s3", cfg.aws_region)
 
     failures: list[dict[str, str]] = []
@@ -206,51 +198,131 @@ def briefing_handler(
     *,
     settings: Settings | None = None,
     repo: HotdealRepository | None = None,
-    telegram: Any | None = None,
+    discord: Any | None = None,
 ) -> dict[str, int]:
     """EventBridge Scheduler 정기 브리핑 Lambda (09:00 / 12:00 / 17:00 KST)."""
     cfg = settings or get_runtime_settings()
-    result = run_briefing(repo or get_lambda_repository(cfg), telegram or TelegramClient(cfg), settings=cfg)
+    result = run_briefing(repo or get_lambda_repository(cfg), discord or DiscordClient(cfg), settings=cfg)
     logger.info("Scheduled briefing finished: %s", result)
     return result
 
 
-def telegram_webhook_handler(
+def _run_discord_async_command(
+    event: dict[str, Any],
+    *,
+    cfg: Settings,
+    repo: HotdealRepository | None,
+    discord: Any | None,
+    chat_service: HotdealChatService | None,
+) -> dict[str, Any]:
+    """Self-async 호출로 전달된 /ask, /brief를 처리해 Discord Follow-up API로 답변을 갱신합니다."""
+    command = str(event.get("command") or "").strip().lower()
+    question = str(event.get("question") or "").strip()
+    application_id = str(event.get("application_id") or "").strip()
+    token = str(event.get("token") or "").strip()
+
+    active_repo = repo or get_lambda_repository(cfg)
+    active_discord = discord or DiscordClient(cfg)
+    active_chat = chat_service or HotdealChatService(repo=active_repo, settings=cfg)
+
+    try:
+        if command == "brief":
+            reply = active_chat.handle_brief(active_discord)
+        elif command == "ask":
+            reply = active_chat.handle_question(question)
+        else:
+            reply = "지원하지 않는 명령어입니다."
+    except Exception as exc:
+        logger.exception("Async Discord command '%s' failed: %s", command, exc)
+        reply = "처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+
+    sent = active_discord.edit_interaction_response(application_id, token, reply)
+    return {"ok": sent, "command": command}
+
+
+def discord_webhook_handler(
     event: dict[str, Any],
     context: Any = None,
     *,
     settings: Settings | None = None,
     repo: HotdealRepository | None = None,
-    telegram: Any | None = None,
+    discord: Any | None = None,
     chat_service: HotdealChatService | None = None,
-    webhook_secret: str | None = None,
+    public_key: str | None = None,
+    lambda_client: Any | None = None,
 ) -> dict[str, Any]:
-    """API Gateway 텔레그램 Webhook Lambda (/start, /brief, 자연어 Q&A)."""
+    """API Gateway Discord Interactions Lambda (/ask, /brief, /help) + Self-Async-Invoke 후처리."""
     cfg = settings or get_runtime_settings()
-    expected = webhook_secret if webhook_secret is not None else os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
-    if not expected:
-        logger.error("TELEGRAM_WEBHOOK_SECRET is not configured.")
-        return json_response(500, {"detail": "Webhook secret is not configured"})
 
-    if not hmac.compare_digest(get_header(event, "X-Telegram-Bot-Api-Secret-Token"), expected):
-        return json_response(401, {"detail": "Invalid webhook secret"})
+    if isinstance(event, dict) and event.get("_discord_async"):
+        return _run_discord_async_command(
+            event,
+            cfg=cfg,
+            repo=repo,
+            discord=discord,
+            chat_service=chat_service,
+        )
+
+    expected_key = (public_key if public_key is not None else cfg.discord_public_key).strip()
+    if not expected_key:
+        logger.error("DISCORD_PUBLIC_KEY is not configured.")
+        return json_response(500, {"detail": "Discord public key is not configured"})
+
+    raw_body = decode_event_body(event)
+    signature = get_header(event, "X-Signature-Ed25519")
+    timestamp = get_header(event, "X-Signature-Timestamp")
+    if not verify_discord_signature(expected_key, signature, timestamp, raw_body):
+        return json_response(401, {"detail": "Invalid request signature"})
 
     try:
-        update = json.loads(decode_event_body(event) or "{}")
+        interaction = json.loads(raw_body or "{}")
     except json.JSONDecodeError:
         return json_response(400, {"detail": "Invalid JSON payload"})
 
-    message = update.get("message") or {}
-    chat_id = (message.get("chat") or {}).get("id")
-    text = str(message.get("text") or "").strip()
-    if chat_id is None or not text:
-        return json_response(200, {"ok": True, "ignored": True})
+    interaction_type = int(interaction.get("type") or 0)
+    if interaction_type == _DISCORD_INTERACTION_PING:
+        return json_response(200, {"type": _DISCORD_RESPONSE_PONG})
 
+    if interaction_type != _DISCORD_INTERACTION_COMMAND:
+        return json_response(400, {"detail": "Unsupported interaction type"})
+
+    data = interaction.get("data") or {}
+    cmd_name = str(data.get("name") or "").strip().lower()
+
+    if cmd_name in ("help", "start"):
+        active_chat = chat_service or HotdealChatService(repo=repo or get_lambda_repository(cfg), settings=cfg)
+        return _discord_message_response(active_chat.handle_help())
+
+    if cmd_name not in ("ask", "brief"):
+        return _discord_message_response("지원하지 않는 명령어입니다. /help를 확인해 주세요.", ephemeral=True)
+
+    question = _extract_command_option(data, "question") if cmd_name == "ask" else ""
+    if cmd_name == "ask" and not question:
+        return _discord_message_response("질문 내용을 입력해 주세요.", ephemeral=True)
+
+    fn_name = getattr(context, "function_name", None) or os.getenv("AWS_LAMBDA_FUNCTION_NAME", "").strip()
+    application_id = str(interaction.get("application_id") or "").strip()
+    token = str(interaction.get("token") or "").strip()
+
+    if fn_name and application_id and token:
+        async_payload = {
+            "_discord_async": True,
+            "command": cmd_name,
+            "question": question,
+            "application_id": application_id,
+            "token": token,
+        }
+        lmb = lambda_client or get_aws_client("lambda", cfg.aws_region)
+        lmb.invoke(
+            FunctionName=fn_name,
+            InvocationType="Event",
+            Payload=json.dumps(async_payload, ensure_ascii=False).encode("utf-8"),
+        )
+        return json_response(200, {"type": _DISCORD_RESPONSE_DEFERRED_MESSAGE})
+
+    # 로컬 테스트 등 self-invoke 대상 함수명이 없을 때 동기 폴백
     active_repo = repo or get_lambda_repository(cfg)
-    active_telegram = telegram or TelegramClient(cfg)
+    active_discord = discord or DiscordClient(cfg)
     active_chat = chat_service or HotdealChatService(repo=active_repo, settings=cfg)
-
-    outcome = active_chat.dispatch_message(int(chat_id), text, active_telegram)
-    if outcome in ("ignored", "unauthorized_chat", "unknown_command"):
-        return json_response(200, {"ok": True, "ignored": outcome})
-    return json_response(200, {"ok": True})
+    reply = active_chat.handle_brief(active_discord) if cmd_name == "brief" else active_chat.handle_question(question)
+    return _discord_message_response(reply)

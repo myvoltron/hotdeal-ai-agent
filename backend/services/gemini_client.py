@@ -78,25 +78,3 @@ class GeminiClient:
                     continue
                 raise
         raise RuntimeError(f"Unreachable retry state for {log_tag}")
-
-    def generate_with_tools(
-        self,
-        *,
-        contents: Any,
-        system_instruction: str,
-        tools: list[Any],
-        model: str | None = None,
-        temperature: float = 0.2,
-    ) -> str:
-        """Tool Calling 기반 대화형 응답을 생성합니다."""
-        client = self._get_client()
-        response = client.models.generate_content(
-            model=model or self.settings.gemini_chat_model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                tools=tools,
-                temperature=temperature,
-            ),
-        )
-        return (response.text or "").strip()

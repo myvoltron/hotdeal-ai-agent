@@ -170,7 +170,7 @@ class RefinedPostResult(BaseModel):
     )
     summary_ko: str = Field(
         default="",
-        description="텔레그램 알림·검색용 한 줄 한국어 핵심 요약 (40~80자 내외, 모음글은 주요 브랜드명 포함)",
+        description="알림·검색용 한 줄 한국어 핵심 요약 (40~80자 내외, 모음글은 주요 브랜드명 포함)",
     )
 
 
@@ -315,6 +315,26 @@ class DealRecord(_DynamoModel):
             created_at=now_iso,
             updated_at=now_iso,
         )
+
+
+class ChatDealSelection(BaseModel):
+    """Track 3 QA 응답용 Gemini Structured Output (deal_id 선별 + 한 줄 안내)."""
+
+    intro: str = Field(
+        default="",
+        description="질문에 대한 담백한 한 줄 안내 또는 요약 (이모지 금지, 링크나 목록은 직접 쓰지 말 것)",
+    )
+    deal_ids: list[str] = Field(
+        default_factory=list,
+        description="질문과 직접 관련된 deal_id 목록 (최대 8개, 관련도/인기순). 제공된 목록의 deal_id만 그대로 사용",
+    )
+    past_search_keyword: str | None = Field(
+        default=None,
+        description=(
+            "사용자가 '예전에 얼마였어 / 역대 최저가 / 최근 얼마까지 떨어졌어' 등 종료된 과거 이력까지 "
+            "조회해야 하는 질문을 했을 때만 핵심 브랜드/메뉴 키워드 1개 (예: '뿌링클'). 현재 할인 질문이면 null"
+        ),
+    )
 
 
 class FilterRuleSuggestionItem(BaseModel):

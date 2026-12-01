@@ -1,23 +1,33 @@
-"""AWS Lambda 핸들러 4종(Ingest / Worker / Briefing / Telegram Webhook) 및 SSM 로드 단위 테스트."""
+"""AWS Lambda 핸들러 5종(Ingest / Worker / Briefing / Discord Interactions / Collector) 및 SSM 로드 단위 테스트."""
 
 from __future__ import annotations
 
 import base64
 import io
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from backend.db import HotdealRepository
 from backend.handlers.collector import collector_handler
-from backend.handlers.lambdas import briefing_handler, ingest_handler, telegram_webhook_handler, worker_handler
+from backend.handlers.lambdas import briefing_handler, discord_webhook_handler, ingest_handler, worker_handler
 from backend.handlers.runtime import load_ssm_secrets, reset_runtime_cache
 from backend.services.chat_agent import HotdealChatService
 from backend.services.refiner import DealRefinerService
 from shared.config import Settings, get_settings, now_kst_iso
-from shared.schemas import DealRecord, IngestBatchRequest, PostRecord, RawPost, RefinedPostResult
-from tests.conftest import FakeGenAIClient, FakeTelegram
+from shared.schemas import (
+    ChatDealSelection,
+    DealRecord,
+    IngestBatchRequest,
+    PostRecord,
+    RawPost,
+    RefinedPostResult,
+)
+from tests.conftest import FakeDiscord, FakeGenAIClient
 
 
 class _FakeS3:
@@ -59,7 +69,7 @@ def test_load_ssm_secrets_populates_missing_and_caches(monkeypatch: pytest.Monke
     reset_runtime_cache()
     monkeypatch.setenv("SSM_PARAM_PREFIX", "/hotdeal")
     monkeypatch.setenv("GOOGLE_API_KEY", "already-set")
-    for key in ("TELEGRAM_BOT_TOKEN", "INGEST_API_KEY", "TELEGRAM_WEBHOOK_SECRET"):
+    for key in ("DISCORD_WEBHOOK_URL", "INGEST_API_KEY"):
         monkeypatch.delenv(key, raising=False)
 
     calls: list[list[str]] = []
@@ -70,9 +80,8 @@ def test_load_ssm_secrets_populates_missing_and_caches(monkeypatch: pytest.Monke
             calls.append(sorted(Names))
             return {
                 "Parameters": [
-                    {"Name": "/hotdeal/telegram-bot-token", "Value": "bot-tok"},
+                    {"Name": "/hotdeal/discord-webhook-url", "Value": "https://discord.com/api/webhooks/1/tok"},
                     {"Name": "/hotdeal/ingest-api-key", "Value": "ingest-sec"},
-                    {"Name": "/hotdeal/telegram-webhook-secret", "Value": "wh-sec"},
                 ],
                 "InvalidParameters": [],
             }
@@ -84,7 +93,11 @@ def test_load_ssm_secrets_populates_missing_and_caches(monkeypatch: pytest.Monke
     assert len(calls) == 1
     assert "/hotdeal/google-api-key" not in calls[0]
     cfg = get_settings()
-    assert (cfg.google_api_key, cfg.telegram_bot_token, cfg.ingest_api_key) == ("already-set", "bot-tok", "ingest-sec")
+    assert (cfg.google_api_key, cfg.discord_webhook_url, cfg.ingest_api_key) == (
+        "already-set",
+        "https://discord.com/api/webhooks/1/tok",
+        "ingest-sec",
+    )
     reset_runtime_cache()
 
 
@@ -225,7 +238,7 @@ def test_ingest_lambda_posts_status_metrics_and_checkpoint(repo: HotdealReposito
 
 def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
     repo: HotdealRepository,
-    telegram: FakeTelegram,
+    discord: FakeDiscord,
     test_settings: Settings,
 ):
     s3 = _FakeS3()
@@ -256,7 +269,7 @@ def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
             )
         ]
     )
-    refiner = DealRefinerService(repo=repo, telegram=telegram, settings=test_settings, genai_client=fake_ai)
+    refiner = DealRefinerService(repo=repo, discord=discord, settings=test_settings, genai_client=fake_ai)
     event = {
         "Records": [
             {"messageId": "ok-1", "body": json.dumps({"bucket": "bkt", "key": "ingest/batch1.json"})},
@@ -269,9 +282,21 @@ def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
     assert repo.get_deal("naver_cafe#701") is not None
 
 
-def test_briefing_and_telegram_webhook_lambdas(
+def _signed_discord_event(priv_key: Ed25519PrivateKey, payload: dict[str, Any], *, bad_sig: bool = False) -> dict:
+    body = json.dumps(payload, ensure_ascii=False)
+    ts = "1733000000"
+    sig = "00" * 64 if bad_sig else priv_key.sign((ts + body).encode("utf-8")).hex()
+    return _http_event(
+        "POST",
+        "/discord/interactions",
+        headers={"x-signature-ed25519": sig, "x-signature-timestamp": ts},
+        body=body,
+    )
+
+
+def test_briefing_and_discord_webhook_lambdas(
     repo: HotdealRepository,
-    telegram: FakeTelegram,
+    discord: FakeDiscord,
     test_settings: Settings,
 ):
     repo.save_deal(
@@ -288,45 +313,90 @@ def test_briefing_and_telegram_webhook_lambdas(
         )
     )
 
-    assert briefing_handler({}, settings=test_settings, repo=repo, telegram=telegram) == {
+    assert briefing_handler({}, settings=test_settings, repo=repo, discord=discord) == {
         "expired": 0,
         "briefed_deals": 1,
         "sent": 1,
     }
+    assert len(discord.sent) == 1
 
-    fake_ai = FakeGenAIClient(text_reply="컴포즈 아메리카노 900원 진행 중입니다.")
-    chat = HotdealChatService(repo=repo, settings=test_settings, genai_client=fake_ai)
-    wh_kw = dict(settings=test_settings, repo=repo, telegram=telegram, chat_service=chat, webhook_secret="wh-secret")
+    priv_key = Ed25519PrivateKey.generate()
+    pub_hex = priv_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    invoked: list[dict[str, Any]] = []
 
-    r_unauth = telegram_webhook_handler(
-        {"headers": {"x-telegram-bot-api-secret-token": "wrong"}, "body": "{}"},
-        **wh_kw,
+    class _FakeLambda:
+        def invoke(self, **kwargs: Any) -> dict[str, int]:
+            invoked.append(kwargs)
+            return {"StatusCode": 202}
+
+    fake_ai = FakeGenAIClient(
+        responses=[
+            ChatDealSelection(intro="현재 진행 중인 커피 할인입니다.", deal_ids=["naver_cafe#b1"]),
+        ]
     )
+    chat = HotdealChatService(repo=repo, settings=test_settings, genai_client=fake_ai)
+    ctx = SimpleNamespace(function_name="hotdeal-ai-agent-DiscordWebhookFunction-test")
+    wh_kw = dict(
+        settings=test_settings,
+        repo=repo,
+        discord=discord,
+        chat_service=chat,
+        public_key=pub_hex,
+        lambda_client=_FakeLambda(),
+    )
+
+    # 1) 잘못된 Ed25519 서명 -> 401
+    r_unauth = discord_webhook_handler(_signed_discord_event(priv_key, {"type": 1}, bad_sig=True), ctx, **wh_kw)
     assert r_unauth["statusCode"] == 401
 
-    r_other = telegram_webhook_handler(
-        {
-            "headers": {"x-telegram-bot-api-secret-token": "wh-secret"},
-            "body": json.dumps({"message": {"chat": {"id": 999}, "text": "커피 할인?"}}),
-        },
+    # 2) PING(type=1) -> PONG(type=1)
+    r_ping = discord_webhook_handler(_signed_discord_event(priv_key, {"type": 1}), ctx, **wh_kw)
+    assert r_ping["statusCode"] == 200
+    assert json.loads(r_ping["body"]) == {"type": 1}
+
+    # 3) /help -> 즉시 응답(type=4)
+    r_help = discord_webhook_handler(
+        _signed_discord_event(priv_key, {"type": 2, "member": {"user": {"id": "100"}}, "data": {"name": "help"}}),
+        ctx,
         **wh_kw,
     )
-    assert json.loads(r_other["body"])["ignored"] == "unauthorized_chat"
-    assert len(fake_ai.calls) == 0
+    assert json.loads(r_help["body"])["type"] == 4
+    assert "먹거리 핫딜 비서" in json.loads(r_help["body"])["data"]["content"]
 
-    for text in ("/start", "/brief", "커피 할인 있어?"):
-        r_ok = telegram_webhook_handler(
-            {
-                "headers": {"x-telegram-bot-api-secret-token": "wh-secret"},
-                "body": json.dumps({"message": {"chat": {"id": 100}, "text": text}}),
-            },
-            **wh_kw,
-        )
-        assert r_ok["statusCode"] == 200
+    # 4) /ask, /brief -> 즉시 Deferred(type=5) + 비동기 self-invoke -> 후처리 follow-up 응답(링크 포함)
+    for cmd_payload in (
+        {
+            "type": 2,
+            "application_id": "app-1",
+            "token": "tok-brief",
+            "member": {"user": {"id": "100"}},
+            "data": {"name": "brief"},
+        },
+        {
+            "type": 2,
+            "application_id": "app-1",
+            "token": "tok-ask",
+            "member": {"user": {"id": "100"}},
+            "data": {"name": "ask", "options": [{"name": "question", "value": "커피 할인 있어?"}]},
+        },
+    ):
+        r_defer = discord_webhook_handler(_signed_discord_event(priv_key, cmd_payload), ctx, **wh_kw)
+        assert r_defer["statusCode"] == 200
+        assert json.loads(r_defer["body"]) == {"type": 5}
 
-    assert any("먹거리 핫딜 비서" in msg for _, msg in telegram.sent)
-    assert any("브리핑 완료" in msg for _, msg in telegram.sent)
-    assert any("컴포즈 아메리카노 900원" in msg for _, msg in telegram.sent)
+    assert len(invoked) == 2
+    assert all(call["InvocationType"] == "Event" for call in invoked)
+
+    for call in invoked:
+        async_ev = json.loads(call["Payload"].decode("utf-8"))
+        res_async = discord_webhook_handler(async_ev, ctx, **wh_kw)
+        assert res_async["ok"] is True
+
+    assert any(tok == "tok-brief" and "브리핑 완료" in text for _, tok, text in discord.edited)
+    assert any(
+        tok == "tok-ask" and "컴포즈 아메리카노 900원" in text and "[원문](<https://example.com/b1>)" in text
+        for _, tok, text in discord.edited
+    )
 
 
 def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkpoint(
