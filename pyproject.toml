@@ -5,9 +5,11 @@ description = "먹거리 특화 핫딜 어그리게이터 (AWS Serverless + Loca
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+  "cryptography>=42.0.0",
   "google-genai>=1.0.0",
   "httpx>=0.27.0",
   "pydantic>=2.0.0",
+  "pydantic-settings>=2.0.0",
   "python-dotenv>=1.0.0",
 ]
 

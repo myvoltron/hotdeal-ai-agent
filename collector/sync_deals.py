@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from itertools import batched
 from typing import Any
 
 import httpx
@@ -24,7 +25,6 @@ from collector.dcinside import DCInsideCollector
 from collector.naver_cafe import NaverCafeCollector
 from shared.config import Settings, configure_logging, get_settings, now_kst, parse_iso_kst
 from shared.defaults import DEFAULT_CRAWL_SOURCES
-from shared.domain import chunked
 from shared.schemas import (
     IngestBatchRequest,
     PostMetricsBatchRequest,
@@ -72,8 +72,12 @@ class IngestApiClient:
 
     def __init__(self, settings: Settings):
         self.base_url = settings.ingest_api_url.rstrip("/").removesuffix("/ingest")
-        self.ingest_url = settings.ingest_api_url
-        self._client = httpx.Client(headers={"X-API-Key": settings.ingest_api_key}, timeout=60.0)
+        client_base_url = f"{self.base_url}/" if self.base_url else ""
+        self._client = httpx.Client(
+            base_url=client_base_url,
+            headers={"X-API-Key": settings.ingest_api_key},
+            timeout=60.0,
+        )
 
     def __enter__(self) -> IngestApiClient:
         return self
@@ -81,17 +85,17 @@ class IngestApiClient:
     def __exit__(self, *args: Any) -> None:
         self._client.close()
 
-    def _post_json(self, url: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+    def _post_json(self, path: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         kwargs: dict[str, Any] = {"json": payload}
         if timeout is not None:
             kwargs["timeout"] = timeout
-        resp = self._client.post(url, **kwargs)
+        resp = self._client.post(path, **kwargs)
         resp.raise_for_status()
         return resp.json()
 
     def fetch_enabled_sources(self, *, fallback_defaults: bool = False) -> list[dict[str, Any]]:
         try:
-            resp = self._client.get(f"{self.base_url}/sources", timeout=10.0)
+            resp = self._client.get("sources", timeout=10.0)
             resp.raise_for_status()
             return list(resp.json())
         except Exception as exc:
@@ -104,31 +108,31 @@ class IngestApiClient:
         """목록에서 발견된 post_id들의 기존 DB 저장 상태를 일괄 조회합니다."""
         statuses: dict[str, dict[str, Any]] = {}
         unique_ids = list(dict.fromkeys(pid for pid in post_ids if pid))
-        for batch in chunked(unique_ids, batch_size):
+        for batch in batched(unique_ids, batch_size):
             req = PostStatusRequest(post_ids=list(batch))
-            body = self._post_json(f"{self.base_url}/posts/status", req.model_dump(), timeout=20.0)
+            body = self._post_json("posts/status", req.model_dump(), timeout=20.0)
             statuses.update(body.get("statuses") or {})
         return statuses
 
     def send_metric_updates(self, updates: Sequence[PostMetricUpdate], batch_size: int = 100) -> int:
         """상세 크롤링 없이 목록 지표만으로 기존 글 반응지표를 0원 갱신합니다."""
         total_updated = 0
-        for batch in chunked(list(updates), batch_size):
+        for batch in batched(list(updates), batch_size):
             req = PostMetricsBatchRequest(updates=list(batch))
-            body = self._post_json(f"{self.base_url}/posts/metrics", req.model_dump(), timeout=30.0)
+            body = self._post_json("posts/metrics", req.model_dump(), timeout=30.0)
             total_updated += int(body.get("updated", 0))
         return total_updated
 
     def update_source_checkpoint(self, source_id: str, synced_through_at: str) -> None:
         """구멍 없이 수집 완료된 체크포인트 시각을 백엔드 crawl_sources에 반영합니다."""
         req = SourceSyncCheckpointRequest(source_id=source_id, synced_through_at=synced_through_at)
-        self._post_json(f"{self.base_url}/sources/checkpoint", req.model_dump(), timeout=15.0)
+        self._post_json("sources/checkpoint", req.model_dump(), timeout=15.0)
 
     def send_posts(self, posts: list[RawPost], batch_size: int = DEFAULT_INGEST_BATCH_SIZE) -> int:
         total_accepted = 0
-        for batch in chunked(posts, batch_size):
+        for batch in batched(posts, batch_size):
             req = IngestBatchRequest(posts=list(batch))
-            body = self._post_json(self.ingest_url, req.model_dump())
+            body = self._post_json("ingest", req.model_dump())
             total_accepted += int(body.get("accepted", 0))
         return total_accepted
 

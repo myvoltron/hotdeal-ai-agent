@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -57,11 +56,12 @@ class FakeGenAIClient:
 
 @pytest.fixture
 def test_settings() -> Settings:
-    return replace(
-        get_settings(),
-        aws_region="ap-northeast-2",
-        ingest_api_key="test-key",
-        discord_webhook_url="https://discord.com/api/webhooks/test/token",
+    return get_settings().model_copy(
+        update={
+            "aws_region": "ap-northeast-2",
+            "ingest_api_key": "test-key",
+            "discord_webhook_url": "https://discord.com/api/webhooks/test/token",
+        }
     )
 
 

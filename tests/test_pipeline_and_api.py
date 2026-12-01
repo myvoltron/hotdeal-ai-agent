@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import replace
 from datetime import datetime
 
 import pytest
@@ -386,7 +385,7 @@ def test_threshold_briefing(
     discord: FakeDiscord,
     test_settings: Settings,
 ):
-    cfg = replace(test_settings, briefing_threshold=3)
+    cfg = test_settings.model_copy(update={"briefing_threshold": 3})
 
     for i in range(1, 3):
         repo.save_deal(
@@ -443,6 +442,9 @@ def test_get_dynamodb_resource_uses_aws_default_credential_chain(
 
 
 def test_gemini_client_forces_v1beta_api_version(test_settings: Settings):
-    cfg = replace(test_settings, google_api_key="dummy-key")
+    cfg = test_settings.model_copy(update={"google_api_key": "dummy-key"})
     client = GeminiClient(settings=cfg)._get_client()
-    assert client._api_client._http_options.api_version == "v1beta"
+    http_opts = client._api_client._http_options
+    assert http_opts.api_version == "v1beta"
+    assert http_opts.retry_options.attempts == 4
+    assert http_opts.retry_options.http_status_codes == [429, 503]

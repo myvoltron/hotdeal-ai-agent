@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
+from itertools import batched
 from typing import Any
 
 from shared.config import now_kst, parse_iso_kst
-from shared.domain import chunked
 
 _SHORT_DEAL_TYPES: dict[str, str] = {
     "타겟/계정별": "타겟",
@@ -113,6 +113,21 @@ def _format_deal_meta_line(deal: Mapping[str, Any], now: datetime | None = None)
     return " · ".join(parts)
 
 
+def _render_deal_lines(
+    deals: Sequence[Mapping[str, Any]],
+    *,
+    start: int = 1,
+    now: datetime,
+    include_expired_badge: bool = False,
+) -> list[str]:
+    """딜 목록을 번호 매긴 2줄 디스코드 마크다운 카드 라인 목록으로 렌더링합니다."""
+    lines: list[str] = []
+    for idx, deal in enumerate(deals, start=start):
+        lines.append(f"{idx}. {_format_deal_headline(deal, include_expired_badge=include_expired_badge)}")
+        lines.append(f"   {_format_deal_meta_line(deal, now=now)}")
+    return lines
+
+
 def format_briefing_messages(
     deals: list[dict[str, Any]],
     now: datetime | None = None,
@@ -124,17 +139,14 @@ def format_briefing_messages(
     current = now or now_kst()
     total = len(deals)
     size = max(1, page_size)
-    pages = list(chunked(deals, size))
+    pages = list(batched(deals, size))
     total_pages = len(pages)
 
     messages: list[str] = []
     for page_idx, chunk in enumerate(pages):
-        start = page_idx * size
         page_suffix = f" ({page_idx + 1}/{total_pages})" if total_pages > 1 else ""
         lines = [f"**{current.strftime('%m/%d %H:%M')} · 총 {total}건{page_suffix}**", ""]
-        for idx, deal in enumerate(chunk, start=start + 1):
-            lines.append(f"{idx}. {_format_deal_headline(deal)}")
-            lines.append(f"   {_format_deal_meta_line(deal, now=current)}")
+        lines.extend(_render_deal_lines(chunk, start=page_idx * size + 1, now=current))
         messages.append("\n".join(lines))
 
     return messages
@@ -169,9 +181,7 @@ def format_qa_response(
     lines: list[str] = []
     if header:
         lines.extend([f"**{header}**", ""])
-    for idx, deal in enumerate(deals, start=1):
-        lines.append(f"{idx}. {_format_deal_headline(deal, include_expired_badge=include_status)}")
-        lines.append(f"   {_format_deal_meta_line(deal, now=current)}")
+    lines.extend(_render_deal_lines(deals, start=1, now=current, include_expired_badge=include_status))
     return "\n".join(lines)
 
 

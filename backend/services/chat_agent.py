@@ -85,6 +85,29 @@ class HotdealChatService:
                     break
         return picked
 
+    def _select_deals(
+        self,
+        question: str,
+        deals: list[dict[str, Any]],
+        *,
+        now_iso: str,
+        system_prompt: str,
+        list_header: str,
+        include_status: bool,
+        log_tag: str,
+    ) -> ChatDealSelection:
+        return self.gemini.generate_structured(
+            contents=(
+                f"현재 시각: {now_iso}\n"
+                f"사용자 질문: {question}\n\n"
+                f"{list_header}\n{format_deals_for_tool(deals, include_status=include_status)}"
+            ),
+            system_instruction=system_prompt,
+            response_schema=ChatDealSelection,
+            log_tag=log_tag,
+            model=self.settings.gemini_chat_model,
+        )
+
     def handle_question(self, question: str) -> str:
         current = now_kst()
         now_iso = current.isoformat(timespec="seconds")
@@ -92,16 +115,14 @@ class HotdealChatService:
         active_deals = self.repo.get_active_deals(now_iso=now_iso, sort_by="popular", limit=50)
         active_by_id = {str(d["deal_id"]): d for d in active_deals}
 
-        selection = self.gemini.generate_structured(
-            contents=(
-                f"현재 시각: {now_iso}\n"
-                f"사용자 질문: {question}\n\n"
-                f"[현재 진행 중인 할인 목록]\n{format_deals_for_tool(active_deals, include_status=False)}"
-            ),
-            system_instruction=QA_ACTIVE_SYSTEM_PROMPT,
-            response_schema=ChatDealSelection,
+        selection = self._select_deals(
+            question,
+            active_deals,
+            now_iso=now_iso,
+            system_prompt=QA_ACTIVE_SYSTEM_PROMPT,
+            list_header="[현재 진행 중인 할인 목록]",
+            include_status=False,
             log_tag="qa:active",
-            model=self.settings.gemini_chat_model,
         )
 
         past_kw = (selection.past_search_keyword or "").strip()
@@ -111,17 +132,14 @@ class HotdealChatService:
                 return f"'{past_kw}' 관련 과거 할인 이력이 없습니다."
 
             past_by_id = {str(d["deal_id"]): d for d in past_deals}
-            past_selection = self.gemini.generate_structured(
-                contents=(
-                    f"현재 시각: {now_iso}\n"
-                    f"사용자 질문: {question}\n\n"
-                    f"[과거 포함 할인 이력 목록 (검색어: {past_kw})]\n"
-                    f"{format_deals_for_tool(past_deals, include_status=True)}"
-                ),
-                system_instruction=QA_PAST_SYSTEM_PROMPT,
-                response_schema=ChatDealSelection,
+            past_selection = self._select_deals(
+                question,
+                past_deals,
+                now_iso=now_iso,
+                system_prompt=QA_PAST_SYSTEM_PROMPT,
+                list_header=f"[과거 포함 할인 이력 목록 (검색어: {past_kw})]",
+                include_status=True,
                 log_tag=f"qa:past:{past_kw}",
-                model=self.settings.gemini_chat_model,
             )
             picked_past = self._pick_deals(past_selection.deal_ids, past_by_id)
             return format_qa_response(past_selection.intro, picked_past, now=current, include_status=True)

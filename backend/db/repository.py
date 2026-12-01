@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
+from itertools import batched
 from typing import Any
 
 from boto3.dynamodb.conditions import Key
@@ -13,7 +14,7 @@ from botocore.exceptions import ClientError
 from backend.db.client import STATUS_EXPIRES_INDEX, ensure_tables_exist, get_dynamodb_resource
 from shared.config import Settings, get_settings, now_kst_iso
 from shared.defaults import DEFAULT_BLOCK_RULES, DEFAULT_CRAWL_SOURCES
-from shared.domain import chunked, matches_keyword, merge_deal_fields
+from shared.domain import matches_keyword, merge_deal_fields
 from shared.schemas import DealRecord, PostMetricUpdate, PostRecord
 
 logger = logging.getLogger(__name__)
@@ -112,7 +113,7 @@ class HotdealRepository:
 
         table_name = self.settings.posts_table
         result: dict[str, dict[str, Any]] = {}
-        for id_batch in chunked(unique_ids, 100):
+        for id_batch in batched(unique_ids, 100):
             keys: list[dict[str, Any]] = [{"post_id": pid} for pid in id_batch]
             while keys:
                 resp = self.dynamodb.batch_get_item(

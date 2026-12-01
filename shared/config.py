@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from typing import Any
 
-from dotenv import load_dotenv
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 KST = timezone(timedelta(hours=9))
 
@@ -44,69 +44,55 @@ def configure_logging(level: int = logging.INFO) -> None:
     logging.getLogger().setLevel(level)
 
 
-def _env_str(name: str, default: str = "") -> str:
-    return os.getenv(name, default).strip()
+class Settings(BaseSettings):
+    """환경변수 및 `.env` 기반 애플리케이션 설정 싱글톤."""
 
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+        str_strip_whitespace=True,
+    )
 
-def _parse_optional_int(value: str | None) -> int | None:
-    if not value or not value.strip():
-        return None
-    try:
-        return int(value.strip())
-    except ValueError:
-        return None
-
-
-def _env_int(name: str, default: int) -> int:
-    parsed = _parse_optional_int(os.getenv(name))
-    return default if parsed is None else parsed
-
-
-@dataclass(frozen=True)
-class Settings:
     # AWS / DynamoDB
-    aws_region: str
-    posts_table: str
-    deals_table: str
-    filter_rules_table: str
-    crawl_sources_table: str
+    aws_region: str = "ap-northeast-2"
+    posts_table: str = "posts"
+    deals_table: str = "deals"
+    filter_rules_table: str = "filter_rules"
+    crawl_sources_table: str = "crawl_sources"
 
     # Ingest API (로컬 Edge 수집기 <-> AWS API Gateway)
-    ingest_api_url: str
-    ingest_api_key: str
+    ingest_api_url: str = ""
+    ingest_api_key: str = ""
 
     # Gemini
-    google_api_key: str
-    gemini_model: str
-    gemini_chat_model: str
+    google_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash-lite"
+    gemini_chat_model: str = ""
 
     # Discord
-    discord_webhook_url: str
-    discord_public_key: str
+    discord_webhook_url: str = ""
+    discord_public_key: str = ""
 
     # Briefing (임계치)
-    briefing_threshold: int
+    briefing_threshold: int = 5
+
+    @field_validator("briefing_threshold", mode="before")
+    @classmethod
+    def _empty_threshold_to_default(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return 5
+        return value
+
+    @model_validator(mode="after")
+    def _fallback_chat_model(self) -> Settings:
+        if not self.gemini_chat_model:
+            object.__setattr__(self, "gemini_chat_model", self.gemini_model)
+        return self
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """환경변수를 읽어 Settings 싱글톤을 반환합니다."""
-    load_dotenv()
-
-    gemini_model = _env_str("GEMINI_MODEL", "gemini-2.5-flash-lite")
-
-    return Settings(
-        aws_region=_env_str("AWS_REGION", "ap-northeast-2"),
-        posts_table=_env_str("POSTS_TABLE", "posts"),
-        deals_table=_env_str("DEALS_TABLE", "deals"),
-        filter_rules_table=_env_str("FILTER_RULES_TABLE", "filter_rules"),
-        crawl_sources_table=_env_str("CRAWL_SOURCES_TABLE", "crawl_sources"),
-        ingest_api_url=_env_str("INGEST_API_URL"),
-        ingest_api_key=_env_str("INGEST_API_KEY"),
-        google_api_key=_env_str("GOOGLE_API_KEY"),
-        gemini_model=gemini_model,
-        gemini_chat_model=_env_str("GEMINI_CHAT_MODEL") or gemini_model,
-        discord_webhook_url=_env_str("DISCORD_WEBHOOK_URL"),
-        discord_public_key=_env_str("DISCORD_PUBLIC_KEY"),
-        briefing_threshold=_env_int("BRIEFING_THRESHOLD", 5),
-    )
+    return Settings()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -338,7 +337,9 @@ def test_ingest_api_client_send_posts_default_batch_chunking(monkeypatch: pytest
         sent_sizes.append(len(posts))
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"accepted": len(posts)})
 
-    cfg = replace(get_settings(), ingest_api_url="https://api.example.com/ingest", ingest_api_key="secret")
+    cfg = get_settings().model_copy(
+        update={"ingest_api_url": "https://api.example.com/ingest", "ingest_api_key": "secret"}
+    )
     posts = [
         RawPost(
             source="dc_chicken",

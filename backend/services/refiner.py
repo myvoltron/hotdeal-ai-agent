@@ -6,6 +6,7 @@ import base64
 import logging
 from collections.abc import Sequence
 from datetime import datetime
+from itertools import batched
 from typing import Any
 
 from google.genai import types
@@ -21,7 +22,7 @@ from backend.services.formatting import (
 from backend.services.gemini_client import GeminiClient
 from backend.services.prefilter import PrefilterService
 from shared.config import Settings, get_settings, now_kst
-from shared.domain import chunked, merge_candidate_records
+from shared.domain import merge_candidate_records
 from shared.schemas import (
     DbDedupResult,
     DealRecord,
@@ -272,7 +273,7 @@ class DealRefinerService:
             return candidates
 
         consolidated: list[DealRecord] = []
-        for chunk in chunked(candidates, self.dedup_chunk_size):
+        for chunk in batched(candidates, self.dedup_chunk_size):
             if len(chunk) < 2:
                 consolidated.extend(chunk)
                 continue
@@ -313,7 +314,7 @@ class DealRefinerService:
         )
         matched_map: dict[int, str] = {}
 
-        for chunk_idx, chunk in enumerate(chunked(candidates, self.dedup_chunk_size)):
+        for chunk_idx, chunk in enumerate(batched(candidates, self.dedup_chunk_size)):
             offset = chunk_idx * self.dedup_chunk_size
             cand_block = _format_candidate_chunk(chunk)
             prompt = f"[신규 배치 후보 목록]:\n{cand_block}\n\n[기존 DB ACTIVE 딜 목록]:\n{db_block}"

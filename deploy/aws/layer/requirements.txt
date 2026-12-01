@@ -16,7 +16,9 @@ cffi==2.1.1 ; platform_python_implementation != 'PyPy'
 charset-normalizer==3.4.5
     # via requests
 cryptography==46.0.5
-    # via google-auth
+    # via
+    #   google-auth
+    #   hotdeal-ai-agent
 distro==1.9.0
     # via google-genai
 google-auth==2.49.1
@@ -46,10 +48,15 @@ pydantic==2.12.5
     # via
     #   google-genai
     #   hotdeal-ai-agent
+    #   pydantic-settings
 pydantic-core==2.41.5
     # via pydantic
-python-dotenv==1.2.2
+pydantic-settings==2.16.3
     # via hotdeal-ai-agent
+python-dotenv==1.2.2
+    # via
+    #   hotdeal-ai-agent
+    #   pydantic-settings
 requests==2.32.5
     # via
     #   google-auth
@@ -64,9 +71,12 @@ typing-extensions==4.15.0
     #   google-genai
     #   pydantic
     #   pydantic-core
+    #   pydantic-settings
     #   typing-inspection
 typing-inspection==0.4.2
-    # via pydantic
+    # via
+    #   pydantic
+    #   pydantic-settings
 urllib3==2.6.3
     # via requests
 websockets==16.0

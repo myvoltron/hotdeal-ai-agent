@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Sequence
+from itertools import batched
 from typing import Any
 
 from backend.db import HotdealRepository
@@ -23,7 +24,6 @@ from collector.sync_deals import (
     sync_sources,
 )
 from shared.config import Settings
-from shared.domain import chunked
 from shared.schemas import CrawlSourceConfig, IngestBatchRequest
 
 logger = logging.getLogger(__name__)
@@ -76,7 +76,7 @@ def _commit_collection_results(
         if not target_bucket or not target_queue:
             raise RuntimeError("INGEST_BUCKET_NAME or INGEST_QUEUE_URL is not configured.")
 
-        for posts_chunk in chunked(all_posts, DEFAULT_INGEST_BATCH_SIZE):
+        for posts_chunk in batched(all_posts, DEFAULT_INGEST_BATCH_SIZE):
             batch = IngestBatchRequest(posts=list(posts_chunk))
             key = enqueue_ingest_batch(
                 batch,
