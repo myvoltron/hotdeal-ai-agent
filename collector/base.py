@@ -288,11 +288,3 @@ class BaseCollector(ABC):
             if idx < total:
                 self.delay(*delay_range)
         return posts, all_ok
-
-    def collect(self, pages: int = 2, limit: int | None = None) -> list[RawPost]:
-        """최신 N페이지 게시글을 수집해 공통 RawPost 리스트로 반환합니다."""
-        list_items, _ = self.scan_list(stop_before=None, max_pages=pages)
-        if limit is not None:
-            list_items = list_items[:limit]
-        posts, _ = self.collect_items(list_items)
-        return posts

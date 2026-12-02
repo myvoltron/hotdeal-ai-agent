@@ -108,10 +108,6 @@ class DiscordClient:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
 
-    @property
-    def enabled(self) -> bool:
-        return bool(parse_webhook_urls(self.settings.discord_webhook_url))
-
     @staticmethod
     def _build_payload(chunk: str, *, suppress_embeds: bool) -> dict[str, object]:
         payload: dict[str, object] = {"content": chunk}

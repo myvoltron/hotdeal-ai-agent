@@ -314,33 +314,6 @@ class HotdealRepository:
             if not status or item.get("status") == status
         ]
 
-    def upsert_filter_rule(
-        self,
-        keyword: str,
-        status: str = "ACTIVE",
-        source: str = "MANUAL",
-        reason: str = "",
-        rule_type: str = "BLOCK_TITLE",
-    ) -> None:
-        """차단 규칙을 등록하거나 갱신합니다."""
-        kw = keyword.strip()
-        if not kw:
-            return
-        existing = self.get_filter_rule(kw, rule_type=rule_type) or {}
-        now_iso = now_kst_iso()
-        self.filter_rules_table.put_item(
-            Item={
-                "rule_type": rule_type,
-                "keyword": kw,
-                "status": status,
-                "source": source,
-                "reason": reason or existing.get("reason", ""),
-                "hit_count": int(existing.get("hit_count", 0)),
-                "created_at": str(existing.get("created_at") or now_iso),
-                "updated_at": now_iso,
-            }
-        )
-
     def set_filter_rule_status(
         self,
         keyword: str,
@@ -350,20 +323,28 @@ class HotdealRepository:
     ) -> bool:
         """규칙 상태를 변경합니다 (ACTIVE 등록/활성화, DISABLED 비활성화)."""
         kw = keyword.strip()
-        existing = self.get_filter_rule(kw, rule_type=rule_type)
-        if not existing:
-            if status == "ACTIVE":
-                self.upsert_filter_rule(
-                    keyword=kw,
-                    status="ACTIVE",
-                    source="MANUAL",
-                    reason=reason,
-                    rule_type=rule_type,
-                )
-                return True
+        if not kw:
             return False
+        existing = self.get_filter_rule(kw, rule_type=rule_type)
+        now_iso = now_kst_iso()
+        if not existing:
+            if status != "ACTIVE":
+                return False
+            self.filter_rules_table.put_item(
+                Item={
+                    "rule_type": rule_type,
+                    "keyword": kw,
+                    "status": "ACTIVE",
+                    "source": "MANUAL",
+                    "reason": reason,
+                    "hit_count": 0,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            )
+            return True
         expr = "SET #st = :st, updated_at = :ts"
-        values: dict[str, Any] = {":st": status, ":ts": now_kst_iso()}
+        values: dict[str, Any] = {":st": status, ":ts": now_iso}
         if reason:
             expr += ", reason = :rsn"
             values[":rsn"] = reason

@@ -8,9 +8,6 @@ from pydantic import BaseModel, Field
 
 DealStatus = Literal["ACTIVE", "EXPIRED"]
 DealType = Literal["확정할인", "선착순", "타겟/계정별", "추첨/랜덤"]
-FilterRuleType = Literal["BLOCK_TITLE", "BLOCK_AUTHOR"]
-FilterRuleStatus = Literal["ACTIVE", "PENDING", "REJECTED", "DISABLED"]
-FilterRuleSource = Literal["SEED", "MANUAL", "AI_SUGGESTED"]
 
 
 class _DynamoModel(BaseModel):
