@@ -12,9 +12,9 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from backend.db.client import STATUS_EXPIRES_INDEX, ensure_tables_exist, get_dynamodb_resource
+from backend.domain import matches_keyword, merge_deal_fields
 from shared.config import Settings, get_settings, now_kst_iso
 from shared.defaults import DEFAULT_BLOCK_RULES, DEFAULT_CRAWL_SOURCES
-from shared.domain import matches_keyword, merge_deal_fields
 from shared.schemas import DealRecord, PostMetricUpdate, PostRecord
 
 logger = logging.getLogger(__name__)

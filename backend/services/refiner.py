@@ -12,6 +12,7 @@ from typing import Any
 from google.genai import types
 
 from backend.db.repository import HotdealRepository
+from backend.domain import merge_candidate_records
 from backend.services.briefing import run_threshold_briefing
 from backend.services.discord_client import DiscordClient
 from backend.services.formatting import (
@@ -22,7 +23,6 @@ from backend.services.formatting import (
 from backend.services.gemini_client import GeminiClient
 from backend.services.prefilter import PrefilterService
 from shared.config import Settings, get_settings, now_kst
-from shared.domain import merge_candidate_records
 from shared.schemas import (
     DbDedupResult,
     DealRecord,
