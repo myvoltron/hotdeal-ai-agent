@@ -23,6 +23,14 @@ Parameters:
     Type: String
     Default: "all"
     Description: Crawl source filter for AWS CollectorFunction (all | dc | naver | none)
+  GeminiModel:
+    Type: String
+    Default: "gemini-2.5-flash-lite"
+    Description: Gemini fallback model ID for WorkerFunction and DiscordWorkerFunction
+  NvidiaModel:
+    Type: String
+    Default: "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    Description: Primary NVIDIA Build model ID (set 'off' to bypass NVIDIA and use Gemini directly)
 
 Globals:
   Function:
@@ -246,7 +254,11 @@ Resources:
     Properties:
       Handler: backend.handlers.lambdas.worker_handler
       MemorySize: 512
-      Timeout: 300
+      Timeout: 450
+      Environment:
+        Variables:
+          GEMINI_MODEL: !Ref GeminiModel
+          NVIDIA_MODEL: !Ref NvidiaModel
       Policies:
         - !Ref SsmSecretsReadPolicy
         - DynamoDBCrudPolicy:
@@ -315,7 +327,11 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: backend.handlers.lambdas.discord_worker_handler
-      Timeout: 60
+      Timeout: 120
+      Environment:
+        Variables:
+          GEMINI_MODEL: !Ref GeminiModel
+          NVIDIA_MODEL: !Ref NvidiaModel
       Policies:
         - !Ref SsmSecretsReadPolicy
         - DynamoDBCrudPolicy:

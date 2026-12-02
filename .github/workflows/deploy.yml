@@ -95,6 +95,6 @@ jobs:
             --region "${AWS_REGION}" \
             --resolve-s3 \
             --capabilities CAPABILITY_IAM \
-            --parameter-overrides "DiscordPublicKey=${{ secrets.DISCORD_PUBLIC_KEY }}" "AllowedDiscordGuildIds=${{ secrets.ALLOWED_DISCORD_GUILD_IDS }}" \
+            --parameter-overrides "DiscordPublicKey=${{ secrets.DISCORD_PUBLIC_KEY }}" "AllowedDiscordGuildIds=${{ secrets.ALLOWED_DISCORD_GUILD_IDS }}" "GeminiModel=${{ vars.GEMINI_MODEL || 'gemini-2.5-flash-lite' }}" "NvidiaModel=${{ vars.NVIDIA_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset
