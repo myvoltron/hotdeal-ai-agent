@@ -1,4 +1,4 @@
-"""통합 3단계 순수 블랙리스트 1차 필터링 (디시·네이버 동일 규칙, DB 차단 규칙 캐시)."""
+"""통합 2단계 순수 블랙리스트 1차 필터링 (디시·네이버 동일 규칙, DB 차단 규칙 캐시)."""
 
 from __future__ import annotations
 
@@ -8,19 +8,11 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
-from shared.defaults import DEFAULT_BLOCK_KEYWORDS
 from shared.schemas import RawPost
 
 logger = logging.getLogger(__name__)
 
-# [1순위] 이미 종료/품절 말머리가 붙은 제목 패턴
-EXPIRED_TITLE_PATTERN = re.compile(
-    r"(\[(?:종료|품절|마감|끌올종료|판매종료)\]|"
-    r"\((?:종료|품절|마감|판매종료)\)|"
-    r"(?:^|\s)(?:종료됨|품절됨|마감됨|끝남)(?:\s|$))"
-)
-
-# [3순위] 초단문 뻘글 판별 시 예외적으로 살려둘 최소 핵심 혜택어 (숫자나 외부 링크가 없어도 통과)
+# 초단문 뻘글 판별 시 예외적으로 살려둘 최소 핵심 혜택어 (숫자나 외부 링크가 없어도 통과)
 CORE_BENEFIT_PATTERN = re.compile(
     r"(할인|쿠폰|특가|선착|반값|무료|증정|핫딜|적립|페이백|배민|요기요|쿠팡이츠|땡겨요|타겟|랜덤|행사|세일|이벤트)",
     re.IGNORECASE,
@@ -46,11 +38,12 @@ def _match_blocked_author(
 
 
 def _match_blocked_title(title: str, block_keywords: Sequence[str] | None) -> str | None:
-    active_blocks = DEFAULT_BLOCK_KEYWORDS if block_keywords is None else block_keywords
-    title_lower = title.lower()
+    active_blocks = () if block_keywords is None else block_keywords
+    title_compact = "".join(title.lower().split())
     for kw in active_blocks:
         cleaned = (kw or "").strip()
-        if cleaned and cleaned.lower() in title_lower:
+        kw_compact = "".join(cleaned.lower().split())
+        if kw_compact and kw_compact in title_compact:
             return cleaned
     return None
 
@@ -70,8 +63,9 @@ def run_prefilter(
     """모든 소스에 동일하게 적용되는 순수 블랙리스트 1차 필터링 (LLM 비용 0원).
 
     우선순위:
-      1순위: 빈 제목 / 종료·품절 말머리 -> 즉시 탈락
-      2순위: DB 차단 규칙 — 작성자(BLOCK_AUTHOR, `{source}#{author_id}` 정확 일치) & 제목(BLOCK_TITLE) -> 즉시 탈락
+      1순위: 빈 제목 -> 즉시 탈락
+      2순위: DB 차단 규칙 — 작성자(BLOCK_AUTHOR, `{source}#{author_id}` 정확 일치) &
+             제목(BLOCK_TITLE, 공백 무시 매칭) -> 즉시 탈락
       3순위: 초단문 뻘글(본문 15자 미만 + 숫자 없음 + 핵심 혜택어 없음 + 외부 링크 없음) -> 이미지 유무 무관 탈락
       그 외: 전부 통과 -> Gemini 정제
 
@@ -83,8 +77,6 @@ def run_prefilter(
 
     if not title:
         return False, "empty_title", None
-    if EXPIRED_TITLE_PATTERN.search(title):
-        return False, "expired_title_prefix", None
     if blocked_author := _match_blocked_author(post, block_authors):
         return False, f"{_BLOCKED_AUTHOR_PREFIX}{blocked_author}", blocked_author
     if blocked_kw := _match_blocked_title(title, block_keywords):
@@ -112,7 +104,7 @@ class PrefilterService:
 
     def _ensure_cache(self) -> tuple[list[str], frozenset[str]]:
         if self.repo is None:
-            return list(DEFAULT_BLOCK_KEYWORDS), frozenset()
+            return [], frozenset()
 
         now_mono = time.monotonic()
         if (
@@ -130,8 +122,8 @@ class PrefilterService:
             self._cache_loaded_at = now_mono
             return self._cached_keywords, self._cached_authors
         except Exception as exc:
-            logger.warning("Failed to load filter_rules from DynamoDB; falling back to defaults: %s", exc)
-            return list(DEFAULT_BLOCK_KEYWORDS), frozenset()
+            logger.warning("Failed to load filter_rules from DynamoDB; running without block rules: %s", exc)
+            return [], frozenset()
 
     def evaluate(self, post: RawPost) -> tuple[bool, str | None]:
         keywords, authors = self._ensure_cache()

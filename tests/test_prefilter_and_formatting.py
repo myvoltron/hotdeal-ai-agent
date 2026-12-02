@@ -45,21 +45,22 @@ def _make_post(
 
 
 def test_prefilter_unified_3_tier_blacklist():
-    # 1순위: 종료 말머리 -> 이미지/링크가 있어도 무조건 탈락
-    passed, reason, _ = run_prefilter(
-        _make_post("[종료] 메가커피 1000원 쿠폰", image_urls=["https://img.example/1.jpg"])
+    # [종료]/(품절) 말머리 제목도 1차 필터는 통과해 2차 정제(EXPIRED 판정)로 넘김
+    assert (
+        run_prefilter(
+            _make_post("[종료] 메가커피 1000원 쿠폰", image_urls=["https://img.example/1.jpg"]),
+        )[0]
+        is True
     )
-    assert passed is False
-    assert reason == "expired_title_prefix"
+    assert run_prefilter(_make_post("(품절) 뿌링클 50% 할인"))[0] is True
 
-    passed2, reason2, _ = run_prefilter(_make_post("(품절) 뿌링클 50% 할인"))
-    assert passed2 is False
-    assert reason2 == "expired_title_prefix"
+    # SEED 기본 차단 없이 block_keywords=None이면 정상 통과
+    assert run_prefilter(_make_post("11/27 OX 퀴즈 정답", content="정답은 3번입니다 이벤트 참여하세요"))[0] is True
 
-    # 2순위: DB 차단 규칙 -> 이미지/링크가 있어도 무조건 탈락
+    # 2순위: DB 차단 규칙 (공백 무시 매칭 + 원본 키워드 반환) -> 이미지/링크가 있어도 무조건 탈락
     passed3, reason3, matched_kw = run_prefilter(
         _make_post(
-            "11/27 신한 SOL OX 퀴즈 정답",
+            "11/27 신한 SOL OX퀴즈 정답",
             source="naver_cafe",
             image_urls=["https://img.example/quiz.jpg"],
             action_urls=["https://quiz.example"],
@@ -69,6 +70,14 @@ def test_prefilter_unified_3_tier_blacklist():
     assert passed3 is False
     assert reason3 == "blocked_rule:OX 퀴즈"
     assert matched_kw == "OX 퀴즈"
+
+    passed4, reason4, matched_kw4 = run_prefilter(
+        _make_post("신한 슈퍼Sol룰렛 당첨 공유", source="naver_cafe"),
+        block_keywords=["슈퍼 Sol 룰렛"],
+    )
+    assert passed4 is False
+    assert reason4 == "blocked_rule:슈퍼 Sol 룰렛"
+    assert matched_kw4 == "슈퍼 Sol 룰렛"
 
     # 3순위 (디시·네이버 동일): 자짤 이미지가 붙어도 본문 15자 미만 + 숫자/혜택어/링크 없으면 탈락
     for src in ("dc_chicken", "naver_cafe"):

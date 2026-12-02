@@ -1,20 +1,8 @@
-"""수집기(Edge)와 백엔드(DB/Prefilter)가 공유하는 기본 시드 설정 (단일 진실 공급원)."""
+"""수집기(Edge)와 백엔드(DB)가 공유하는 기본 시드 설정 (단일 진실 공급원)."""
 
 from __future__ import annotations
 
 from typing import Any
-
-# 1차 필터 기본 차단 규칙: (키워드, 사유)
-DEFAULT_BLOCK_RULES: tuple[tuple[str, str], ...] = (
-    ("OX 퀴즈", "앱테크 퀴즈 정답 글"),
-    ("퀴즈 정답", "앱테크 퀴즈 정답 글"),
-    ("클릭 적립", "네이버페이/앱테크 클릭 적립 글"),
-    ("출석 체크 적립", "앱테크 출석 적립 글"),
-    ("알뜰폰 요금제", "통신사/알뜰폰 비먹거리 글"),
-    ("통신사 번호이동", "통신사/알뜰폰 비먹거리 글"),
-)
-
-DEFAULT_BLOCK_KEYWORDS: tuple[str, ...] = tuple(keyword for keyword, _ in DEFAULT_BLOCK_RULES)
 
 # crawl_sources 테이블 초기 시드 및 --dry-run 오프라인 폴백용 기본 수집 소스
 DEFAULT_CRAWL_SOURCES: tuple[dict[str, Any], ...] = (

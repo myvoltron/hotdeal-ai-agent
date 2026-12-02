@@ -337,23 +337,6 @@ class ChatDealSelection(BaseModel):
     )
 
 
-class FilterRuleSuggestionItem(BaseModel):
-    """반자동 학습 루프가 제안하는 단일 차단 키워드 후보."""
-
-    keyword: str = Field(
-        description="제목에 포함될 때 확실히 비먹거리 노이즈를 차단할 구체적 키워드 (2~20자, 너무 포괄적인 단어 금지)"
-    )
-    reason: str = Field(description="이 키워드를 차단 후보로 제안하는 이유 (한국어 한 줄)")
-    matched_count: int = Field(description="분석 대상 비먹거리 제목 중 이 키워드에 해당하는 건수")
-    sample_titles: list[str] = Field(default_factory=list, description="해당 키워드가 포함된 대표 제목 최대 3개")
-
-
-class FilterRuleSuggestionBatch(BaseModel):
-    """Gemini가 제안하는 차단 키워드 후보 목록."""
-
-    suggestions: list[FilterRuleSuggestionItem] = Field(default_factory=list)
-
-
 class CrawlSourceConfig(BaseModel):
     """DynamoDB crawl_sources 테이블 및 GET /sources 응답 스키마."""
 

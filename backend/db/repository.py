@@ -14,7 +14,7 @@ from botocore.exceptions import ClientError
 from backend.db.client import STATUS_EXPIRES_INDEX, ensure_tables_exist, get_dynamodb_resource
 from backend.domain import matches_keyword, merge_deal_fields
 from shared.config import Settings, get_settings, now_kst_iso
-from shared.defaults import DEFAULT_BLOCK_RULES, DEFAULT_CRAWL_SOURCES
+from shared.defaults import DEFAULT_CRAWL_SOURCES
 from shared.schemas import DealRecord, PostMetricUpdate, PostRecord
 
 logger = logging.getLogger(__name__)
@@ -298,30 +298,7 @@ class HotdealRepository:
         matched.sort(key=lambda d: d.get("posted_at", ""), reverse=True)
         return matched[:limit]
 
-    # ── filter_rules (1차 필터 동적 차단 규칙 & 반자동 학습) ───────────
-
-    def ensure_default_filter_rules(self) -> int:
-        """초기 기본 차단 규칙을 seed합니다 (이미 존재하거나 REJECTED/DISABLED면 덮어쓰지 않음)."""
-        created = 0
-        now_iso = now_kst_iso()
-        for keyword, reason in DEFAULT_BLOCK_RULES:
-            item = {
-                "rule_type": "BLOCK_TITLE",
-                "keyword": keyword,
-                "status": "ACTIVE",
-                "source": "SEED",
-                "reason": reason,
-                "sample_titles": [],
-                "hit_count": 0,
-                "suggested_hits": 0,
-                "created_at": now_iso,
-                "updated_at": now_iso,
-            }
-            if self._put_if_absent(self.filter_rules_table, item, "keyword"):
-                created += 1
-        if created:
-            logger.info("Seeded %d default BLOCK_TITLE filter rule(s).", created)
-        return created
+    # ── filter_rules (1차 필터 동적 차단 규칙) ──────────────────────
 
     def get_filter_rule(self, keyword: str, rule_type: str = "BLOCK_TITLE") -> dict[str, Any] | None:
         return self._get_item(self.filter_rules_table, {"rule_type": rule_type, "keyword": keyword.strip()})
@@ -343,8 +320,6 @@ class HotdealRepository:
         status: str = "ACTIVE",
         source: str = "MANUAL",
         reason: str = "",
-        sample_titles: list[str] | None = None,
-        suggested_hits: int = 0,
         rule_type: str = "BLOCK_TITLE",
     ) -> None:
         """차단 규칙을 등록하거나 갱신합니다."""
@@ -353,7 +328,6 @@ class HotdealRepository:
             return
         existing = self.get_filter_rule(kw, rule_type=rule_type) or {}
         now_iso = now_kst_iso()
-        samples = sample_titles if sample_titles is not None else existing.get("sample_titles", [])
         self.filter_rules_table.put_item(
             Item={
                 "rule_type": rule_type,
@@ -361,39 +335,11 @@ class HotdealRepository:
                 "status": status,
                 "source": source,
                 "reason": reason or existing.get("reason", ""),
-                "sample_titles": list(samples)[:5],
                 "hit_count": int(existing.get("hit_count", 0)),
-                "suggested_hits": int(suggested_hits or existing.get("suggested_hits", 0)),
                 "created_at": str(existing.get("created_at") or now_iso),
                 "updated_at": now_iso,
             }
         )
-
-    def suggest_filter_rule(
-        self,
-        keyword: str,
-        reason: str,
-        sample_titles: list[str],
-        suggested_hits: int,
-        rule_type: str = "BLOCK_TITLE",
-    ) -> bool:
-        """AI가 제안한 차단 후보를 PENDING으로 저장합니다. 이미 ACTIVE/REJECTED/DISABLED면 무시합니다."""
-        kw = keyword.strip()
-        if not kw:
-            return False
-        existing = self.get_filter_rule(kw, rule_type=rule_type)
-        if existing and existing.get("status") in ("ACTIVE", "REJECTED", "DISABLED"):
-            return False
-        self.upsert_filter_rule(
-            keyword=kw,
-            status="PENDING",
-            source="AI_SUGGESTED",
-            reason=reason,
-            sample_titles=sample_titles[:5],
-            suggested_hits=suggested_hits,
-            rule_type=rule_type,
-        )
-        return True
 
     def set_filter_rule_status(
         self,
@@ -402,7 +348,7 @@ class HotdealRepository:
         rule_type: str = "BLOCK_TITLE",
         reason: str = "",
     ) -> bool:
-        """규칙 상태를 변경합니다 (PENDING -> ACTIVE 승인, REJECTED 거절, DISABLED 비활성화)."""
+        """규칙 상태를 변경합니다 (ACTIVE 등록/활성화, DISABLED 비활성화)."""
         kw = keyword.strip()
         existing = self.get_filter_rule(kw, rule_type=rule_type)
         if not existing:
@@ -451,17 +397,6 @@ class HotdealRepository:
         ]
         items.sort(key=lambda p: p.get("posted_at", ""), reverse=True)
         return items[:limit]
-
-    def list_all_deal_texts(self, limit: int = 1000) -> list[str]:
-        """오탐 방지 안전장치용: 실제 정제된 deals 테이블의 제목/상품명 목록을 반환합니다."""
-        texts: list[str] = []
-        for raw in self._iter_items(self.deals_table.scan, ProjectionExpression="title, brand_product"):
-            combined = f"{raw.get('title') or ''} {raw.get('brand_product') or ''}".strip()
-            if combined:
-                texts.append(combined.lower())
-                if len(texts) >= limit:
-                    break
-        return texts
 
     # ── crawl_sources (수집 소스 DB 관리) ────────────────────────────
 
@@ -515,6 +450,5 @@ def create_repository(
         ensure_tables_exist(ddb, cfg)
     repo = HotdealRepository(dynamodb=ddb, settings=cfg)
     if seed_defaults:
-        repo.ensure_default_filter_rules()
         repo.ensure_default_crawl_sources()
     return repo
