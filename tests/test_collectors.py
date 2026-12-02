@@ -10,12 +10,12 @@ import pytest
 
 from collector.dcinside import DCInsideCollector
 from collector.naver_cafe import NaverCafeCollector
-from collector.sync_deals import (
+from collector.runner import (
     DEFAULT_INGEST_BATCH_SIZE,
-    IngestApiClient,
     compute_sync_window,
     sync_sources,
 )
+from scripts.sync_deals import IngestApiClient
 from shared.config import KST, get_settings
 from shared.schemas import RawPost
 

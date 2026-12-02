@@ -16,7 +16,7 @@ from backend.handlers.runtime import (
     resolve_ingest_storage,
 )
 from collector.base import BaseCollector
-from collector.sync_deals import (
+from collector.runner import (
     DEFAULT_INGEST_BATCH_SIZE,
     SourceSyncResult,
     build_collector,

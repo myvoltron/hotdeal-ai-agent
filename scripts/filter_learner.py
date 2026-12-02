@@ -5,12 +5,12 @@ Gemini가 is_deal=False로 판정한 최근 비먹거리 글 제목들을 주기
 실제 deals 테이블의 먹거리 딜과 충돌하는 후보는 오탐 방지를 위해 자동 제외합니다.
 
 Usage:
-    uv run python -m backend.services.filter_learner --suggest --days 7
-    uv run python -m backend.services.filter_learner --list [--type BLOCK_TITLE|BLOCK_AUTHOR] [--status PENDING]
-    uv run python -m backend.services.filter_learner --approve "삼성증권"
-    uv run python -m backend.services.filter_learner --type BLOCK_AUTHOR --source dc_chicken --approve "ㅇㅇ-223.39"
-    uv run python -m backend.services.filter_learner --reject "신한"
-    uv run python -m backend.services.filter_learner --disable "클릭 적립"
+    uv run python -m scripts.filter_learner --suggest --days 7
+    uv run python -m scripts.filter_learner --list [--type BLOCK_TITLE|BLOCK_AUTHOR] [--status PENDING]
+    uv run python -m scripts.filter_learner --approve "삼성증권"
+    uv run python -m scripts.filter_learner --type BLOCK_AUTHOR --source dc_chicken --approve "ㅇㅇ-223.39"
+    uv run python -m scripts.filter_learner --reject "신한"
+    uv run python -m scripts.filter_learner --disable "클릭 적립"
 """
 
 from __future__ import annotations

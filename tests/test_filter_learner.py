@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from backend.db import HotdealRepository
-from backend.services.filter_learner import FilterRuleLearner, _resolve_rule_key
 from backend.services.prefilter import PrefilterService
+from scripts.filter_learner import FilterRuleLearner, _resolve_rule_key
 from shared.config import now_kst_iso
 from shared.schemas import (
     DealRecord,

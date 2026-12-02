@@ -5,7 +5,7 @@
 
 ## 아키텍처 요약
 
-* **수집기 (`collector/` + `CollectorFunction`):** EventBridge(매일 06:00~23:30 KST 30분 주기, 00:00~06:00 야간 중단)로 AWS Lambda에서 디시인사이드·네이버 카페를 병렬 수집하거나, 로컬 CLI(`collector.sync_deals`)로 `GET /sources` → `POST /posts/status` → `POST /ingest` 하이브리드 실행 지원
+* **수집기 (`collector/` + `CollectorFunction`):** EventBridge(매일 06:00~23:30 KST 30분 주기, 00:00~06:00 야간 중단)로 AWS Lambda에서 디시인사이드·네이버 카페를 병렬 수집하거나, 로컬 CLI(`scripts.sync_deals`)로 `GET /sources` → `POST /posts/status` → `POST /ingest` 하이브리드 실행 지원
 * **AWS 서버리스 백엔드 (`template.yaml`, `backend/handlers/`)**:
   * **Collector Lambda (EventBridge Scheduler, 06:00~23:30 KST 30분 주기):** 전용 Layer(`curl-cffi`, `lxml`, `pillow`, `bs4`)로 활성 소스를 병렬 수집해 S3+SQS에 직접 적재하고 반응지표·체크포인트 갱신 (`CollectorSourceFilter`로 특정 소스만 실행 가능)
   * **Ingest Lambda (`GET /sources`, `POST /posts/status`, `POST /posts/metrics`, `POST /sources/checkpoint`, `POST /ingest`):** `X-API-Key` 검증 후 배치 JSON을 S3(1일 만료)에 저장하고 SQS에 키 전달 (API Gateway Throttling 적용)
@@ -61,25 +61,25 @@ uv run python scripts/register_discord_commands.py \
 ### 1. Edge 수집기 실행
 `.env`에 `INGEST_API_URL`, `INGEST_API_KEY` 설정 후 실행합니다.
 ```bash
-uv run python -m collector.sync_deals
+uv run python -m scripts.sync_deals
 
 # 부분 테스트
-uv run python -m collector.sync_deals --source naver --pages 1 --limit 5 --dry-run
-uv run python -m collector.sync_deals --source dc --pages 1 --limit 5
+uv run python -m scripts.sync_deals --source naver --pages 1 --limit 5 --dry-run
+uv run python -m scripts.sync_deals --source dc --pages 1 --limit 5
 ```
 
 ### 2. `filter_rules` 반자동 학습 및 작성자 차단 CLI
 로컬 AWS 프로필로 운영 DynamoDB의 `filter_rules`를 직접 관리합니다.
 ```bash
-uv run python -m backend.services.filter_learner --suggest --days 7
-uv run python -m backend.services.filter_learner --list --status PENDING
-uv run python -m backend.services.filter_learner --approve "키워드"
-uv run python -m backend.services.filter_learner --reject "키워드"
+uv run python -m scripts.filter_learner --suggest --days 7
+uv run python -m scripts.filter_learner --list --status PENDING
+uv run python -m scripts.filter_learner --approve "키워드"
+uv run python -m scripts.filter_learner --reject "키워드"
 
 # 커뮤니티별 작성자 차단 (BLOCK_AUTHOR — `{source}#{author_id}` 격리 저장)
-uv run python -m backend.services.filter_learner --type BLOCK_AUTHOR --source dc_chicken --approve "고닉uid" --reason "뻘글 도배"
-uv run python -m backend.services.filter_learner --type BLOCK_AUTHOR --list
-uv run python -m backend.services.filter_learner --type BLOCK_AUTHOR --source dc_chicken --disable "고닉uid"
+uv run python -m scripts.filter_learner --type BLOCK_AUTHOR --source dc_chicken --approve "고닉uid" --reason "뻘글 도배"
+uv run python -m scripts.filter_learner --type BLOCK_AUTHOR --list
+uv run python -m scripts.filter_learner --type BLOCK_AUTHOR --source dc_chicken --disable "고닉uid"
 ```
 
 ## 테스트 실행 (`moto` 오프라인)
