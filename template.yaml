@@ -17,8 +17,8 @@ Parameters:
     Description: SSM Parameter Store prefix for SecureString secrets (must start with /)
   CollectorSchedule:
     Type: String
-    Default: "rate(30 minutes)"
-    Description: EventBridge schedule expression for periodic crawl execution
+    Default: "cron(0,30 6-23 * * ? *)"
+    Description: EventBridge schedule expression for periodic crawl execution (06:00-23:30 KST, paused 00:00-05:59)
   CollectorSourceFilter:
     Type: String
     Default: "all"
@@ -351,6 +351,7 @@ Resources:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: !Ref CollectorSchedule
+            ScheduleExpressionTimezone: Asia/Seoul
             FlexibleTimeWindow:
               Mode: "OFF"
 

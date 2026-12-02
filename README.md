@@ -5,9 +5,9 @@
 
 ## 아키텍처 요약
 
-* **수집기 (`collector/` + `CollectorFunction`):** EventBridge(기본 30분 주기)로 AWS Lambda에서 디시인사이드·네이버 카페를 병렬 수집하거나, 로컬 CLI(`collector.sync_deals`)로 `GET /sources` → `POST /posts/status` → `POST /ingest` 하이브리드 실행 지원
+* **수집기 (`collector/` + `CollectorFunction`):** EventBridge(매일 06:00~23:30 KST 30분 주기, 00:00~06:00 야간 중단)로 AWS Lambda에서 디시인사이드·네이버 카페를 병렬 수집하거나, 로컬 CLI(`collector.sync_deals`)로 `GET /sources` → `POST /posts/status` → `POST /ingest` 하이브리드 실행 지원
 * **AWS 서버리스 백엔드 (`template.yaml`, `backend/handlers/`)**:
-  * **Collector Lambda (EventBridge Scheduler, 30분 주기):** 전용 Layer(`curl-cffi`, `lxml`, `pillow`, `bs4`)로 활성 소스를 병렬 수집해 S3+SQS에 직접 적재하고 반응지표·체크포인트 갱신 (`CollectorSourceFilter`로 특정 소스만 실행 가능)
+  * **Collector Lambda (EventBridge Scheduler, 06:00~23:30 KST 30분 주기):** 전용 Layer(`curl-cffi`, `lxml`, `pillow`, `bs4`)로 활성 소스를 병렬 수집해 S3+SQS에 직접 적재하고 반응지표·체크포인트 갱신 (`CollectorSourceFilter`로 특정 소스만 실행 가능)
   * **Ingest Lambda (`GET /sources`, `POST /posts/status`, `POST /posts/metrics`, `POST /sources/checkpoint`, `POST /ingest`):** `X-API-Key` 검증 후 배치 JSON을 S3(1일 만료)에 저장하고 SQS에 키 전달 (API Gateway Throttling 적용)
   * **Worker Lambda (SQS 트리거):**
     * **순수 블랙리스트 1차 필터 (0원):** ① 종료 말머리 → ② `filter_rules` 차단 규칙(`BLOCK_AUTHOR`·`BLOCK_TITLE`) → ③ 초단문 뻘글
