@@ -62,12 +62,10 @@ class GeminiClient:
         prompt: str,
         system_instruction: str,
         response_schema: type[T],
-        log_tag: str,
         images: Sequence[EncodedImage] = (),
         model: str | None = None,
     ) -> T:
         """JSON Structured Output(thinking_budget=0)을 호출합니다."""
-        _ = log_tag
         client = self._get_client()
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,

@@ -98,18 +98,8 @@ def test_nvidia_downgrade_caches_compatible_mode(test_settings: Settings):
     cfg = _nvidia_settings(test_settings)
     nvidia = NvidiaClient(settings=cfg, http_client=httpx.Client(transport=httpx.MockTransport(handler)), retry_delay=0)
 
-    first = nvidia.generate_structured(
-        prompt="q1",
-        system_instruction="sys",
-        response_schema=_SampleOut,
-        log_tag="m1",
-    )
-    second = nvidia.generate_structured(
-        prompt="q2",
-        system_instruction="sys",
-        response_schema=_SampleOut,
-        log_tag="m2",
-    )
+    first = nvidia.generate_structured(prompt="q1", system_instruction="sys", response_schema=_SampleOut)
+    second = nvidia.generate_structured(prompt="q2", system_instruction="sys", response_schema=_SampleOut)
 
     assert first.label == "cached"
     assert second.label == "cached"

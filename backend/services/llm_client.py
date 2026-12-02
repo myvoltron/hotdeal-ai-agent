@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import re
@@ -28,6 +27,7 @@ RETRYABLE_STATUS_CODES = frozenset({429, 503})
 HARD_FAILURE_COOLDOWN_SECONDS = 600.0
 TRANSIENT_FAILURE_THRESHOLD = 3
 TRANSIENT_FAILURE_COOLDOWN_SECONDS = 180.0
+_NVIDIA_MODES = ("json_schema+no_thinking", "json_schema", "json_object")
 
 # 컨테이너 warm 재사용 동안 유지되는 호환 모드 캐시 & 2변수 서킷브레이커
 _MODE_CACHE: dict[str, str] = {}
@@ -66,7 +66,7 @@ def normalize_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
             out["required"] = list(out["properties"].keys())
         return out
 
-    return _visit(copy.deepcopy(schema))
+    return _visit(schema)
 
 
 def _build_user_content(prompt: str, images: Sequence[EncodedImage]) -> str | list[dict[str, Any]]:
@@ -140,19 +140,6 @@ class NvidiaClient:
         return self._http_client
 
     @staticmethod
-    def _candidate_modes(target_model: str, *, enable_thinking: bool) -> list[str]:
-        modes = (
-            ["json_schema+thinking", "json_object"]
-            if enable_thinking
-            else ["json_schema+no_thinking", "json_schema", "json_object"]
-        )
-        cache_key = f"{target_model}:thinking" if enable_thinking else target_model
-        cached = _MODE_CACHE.get(cache_key)
-        if cached in modes:
-            return modes[modes.index(cached) :]
-        return modes
-
-    @staticmethod
     def _build_payload(
         *,
         model: str,
@@ -210,7 +197,7 @@ class NvidiaClient:
             return resp
         raise AssertionError("Unreachable")  # pragma: no cover
 
-    def generate_structured_with_meta(
+    def generate_structured(
         self,
         *,
         prompt: str,
@@ -218,9 +205,8 @@ class NvidiaClient:
         response_schema: type[T],
         images: Sequence[EncodedImage] = (),
         model: str | None = None,
-        enable_thinking: bool = False,
-    ) -> tuple[T, str, dict[str, Any], float]:
-        """NVIDIA Chat Completions로 JSON Structured Output을 생성하고 (결과, 모드, usage, 소요시간)을 반환합니다."""
+    ) -> T:
+        """NVIDIA Chat Completions로 JSON Structured Output을 생성합니다."""
         api_key = self.settings.nvidia_api_key
         if not api_key:
             raise ValueError("NVIDIA_API_KEY 환경변수가 설정되지 않았습니다.")
@@ -234,10 +220,9 @@ class NvidiaClient:
         }
         strict_schema = normalize_strict_schema(response_schema.model_json_schema())
         user_content = _build_user_content(prompt, images)
-        modes = self._candidate_modes(target_model, enable_thinking=enable_thinking)
-        cache_key = f"{target_model}:thinking" if enable_thinking else target_model
+        cached = _MODE_CACHE.get(target_model)
+        modes = _NVIDIA_MODES[_NVIDIA_MODES.index(cached) :] if cached in _NVIDIA_MODES else _NVIDIA_MODES
 
-        t0 = time.perf_counter()
         resp: httpx.Response | None = None
         used_mode = modes[0]
         for idx, mode in enumerate(modes):
@@ -256,44 +241,20 @@ class NvidiaClient:
             break
 
         assert resp is not None
-        elapsed = time.perf_counter() - t0
         if resp.status_code >= 400:
             raise NvidiaApiError(
                 f"HTTP {resp.status_code}: {sanitize_snippet(resp.text, api_key)}",
                 status_code=resp.status_code,
             )
 
-        _MODE_CACHE[cache_key] = used_mode
-        data = resp.json()
-        raw_text = _extract_message_text(data)
+        _MODE_CACHE[target_model] = used_mode
+        raw_text = _extract_message_text(resp.json())
         try:
-            parsed = response_schema.model_validate_json(_extract_json_text(raw_text))
+            return response_schema.model_validate_json(_extract_json_text(raw_text))
         except Exception as exc:
             raise NvidiaApiError(
                 f"JSON 스키마 파싱 실패 ({type(exc).__name__}): {sanitize_snippet(raw_text, api_key, 400)}"
             ) from exc
-
-        return parsed, used_mode, dict(data.get("usage") or {}), elapsed
-
-    def generate_structured(
-        self,
-        *,
-        prompt: str,
-        system_instruction: str,
-        response_schema: type[T],
-        log_tag: str,
-        images: Sequence[EncodedImage] = (),
-        model: str | None = None,
-    ) -> T:
-        _ = log_tag
-        parsed, _, _, _ = self.generate_structured_with_meta(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            response_schema=response_schema,
-            images=images,
-            model=model,
-        )
-        return parsed
 
 
 class LlmClient:
@@ -326,32 +287,26 @@ class LlmClient:
 
     def _record_nvidia_failure(self, exc: Exception, *, log_tag: str) -> None:
         global _cb_cooldown_until, _cb_consecutive_failures
-        now = self._clock()
         status_code = getattr(exc, "status_code", None)
         masked = sanitize_snippet(str(exc), self.settings.nvidia_api_key)
 
+        cooldown = 0.0
         if status_code in HARD_FAILURE_STATUS_CODES:
-            _cb_cooldown_until = now + HARD_FAILURE_COOLDOWN_SECONDS
+            cooldown = HARD_FAILURE_COOLDOWN_SECONDS
             _cb_consecutive_failures = 0
-            logger.warning(
-                "NVIDIA model '%s' returned HTTP %s on %s; opening circuit for %ds and falling back to Gemini: %s",
-                self.settings.nvidia_model,
-                status_code,
-                log_tag,
-                int(HARD_FAILURE_COOLDOWN_SECONDS),
-                masked,
-            )
-            return
+        else:
+            _cb_consecutive_failures += 1
+            if _cb_consecutive_failures >= TRANSIENT_FAILURE_THRESHOLD:
+                cooldown = TRANSIENT_FAILURE_COOLDOWN_SECONDS
+                _cb_consecutive_failures = 0
 
-        _cb_consecutive_failures += 1
-        if _cb_consecutive_failures >= TRANSIENT_FAILURE_THRESHOLD:
-            _cb_cooldown_until = now + TRANSIENT_FAILURE_COOLDOWN_SECONDS
-            _cb_consecutive_failures = 0
+        if cooldown:
+            _cb_cooldown_until = self._clock() + cooldown
             logger.warning(
-                "NVIDIA failed %d consecutive times on %s; opening circuit for %ds and falling back to Gemini: %s",
-                TRANSIENT_FAILURE_THRESHOLD,
+                "NVIDIA circuit open (%ds) on %s (status=%s); falling back to Gemini: %s",
+                int(cooldown),
                 log_tag,
-                int(TRANSIENT_FAILURE_COOLDOWN_SECONDS),
+                status_code or type(exc).__name__,
                 masked,
             )
             return
@@ -383,7 +338,6 @@ class LlmClient:
                         prompt=prompt,
                         system_instruction=system_instruction,
                         response_schema=response_schema,
-                        log_tag=log_tag,
                         images=images,
                     )
                     self._record_nvidia_success()
@@ -395,7 +349,6 @@ class LlmClient:
             prompt=prompt,
             system_instruction=system_instruction,
             response_schema=response_schema,
-            log_tag=log_tag,
             images=images,
             model=gemini_model,
         )
