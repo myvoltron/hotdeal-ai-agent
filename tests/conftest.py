@@ -60,6 +60,7 @@ def test_settings() -> Settings:
         update={
             "aws_region": "ap-northeast-2",
             "ingest_api_key": "test-key",
+            "nvidia_api_key": "",
             "discord_webhook_url": "https://discord.com/api/webhooks/test/token",
             "allowed_discord_guild_ids": "guild-1",
         }

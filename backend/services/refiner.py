@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import base64
 import logging
 from collections.abc import Sequence
 from datetime import datetime
 from itertools import batched
 from typing import Any
-
-from google.genai import types
 
 from backend.db.repository import HotdealRepository
 from backend.domain import merge_candidate_records
@@ -20,7 +17,7 @@ from backend.services.formatting import (
     format_deal_for_dedup,
     parse_iso_kst,
 )
-from backend.services.gemini_client import GeminiClient
+from backend.services.llm_client import LlmClient
 from backend.services.prefilter import PrefilterService
 from shared.config import Settings, get_settings, now_kst
 from shared.schemas import (
@@ -53,7 +50,7 @@ EXTRACT_SYSTEM_PROMPT = """너는 한국 먹거리(치킨, 피자, 카페, 배�
 3. 환각(Hallucination) 금지: 본문·이미지에 없는 가격(effective_price_krw), 플랫폼, 링크는
    절대 추측하지 말고 null로 남겨. action_url은 제공된 외부 링크 중 실제 쿠폰/구매 URL만 선택해.
 4. 보수적 만료 판별:
-   - 본문·최신 댓글에 종료/품절/마감/끝남/놓쳤/털림/막힘/소진 언급이 있으면 status="EXPIRED".
+   - 제목·본문·최신 댓글에 종료/품절/마감/끝남/놓쳤/털림/막힘/소진 언급이 있으면 status="EXPIRED".
    - 명시된 종료 시각이 현재 시각(now)보다 이전이면 반드시 status="EXPIRED".
    - 기한 미명시 선착순/당일 딜은 보수적으로 posted_at + 12시간을 expires_at(+09:00)으로 설정해.
 5. deal_type은 '확정할인' | '선착순' | '타겟/계정별' | '추첨/랜덤' 중 가장 적절한 것을 골라.
@@ -114,6 +111,22 @@ def _record_deal_link(
         post_to_deal_id[sp_id] = deal_id
 
 
+def build_extract_prompt(post: RawPost, now_iso: str) -> str:
+    """Stage 1 정제용 텍스트 프롬프트를 생성합니다 (프로덕션·테스트 CLI 공용)."""
+    comments_block = "\n".join(f"- {c}" for c in post.comments[:15]) if post.comments else "(댓글 없음)"
+    urls_block = "\n".join(f"- {u}" for u in post.action_urls[:5]) if post.action_urls else "(없음)"
+
+    return (
+        f"현재 시각(now): {now_iso}\n"
+        f"작성 시각(posted_at): {post.posted_at}\n"
+        f"출처: {post.source} (좋아요 {post.like_count}, 조회 {post.view_count}, 댓글 {post.comment_count})\n"
+        f"제목: {post.title}\n"
+        f"본문:\n{(post.content or '')[:3000]}\n\n"
+        f"외부 구매/쿠폰 링크:\n{urls_block}\n\n"
+        f"댓글 (초기 + 최신):\n{comments_block}"
+    )
+
+
 class DealRefinerService:
     """posts + deals 2-테이블 기반 3단계 청크 상한 배치 정제 파이프라인."""
 
@@ -123,43 +136,22 @@ class DealRefinerService:
         discord: DiscordClient | None = None,
         settings: Settings | None = None,
         genai_client: Any | None = None,
+        llm_client: LlmClient | None = None,
         dedup_chunk_size: int = DEDUP_CHUNK_SIZE,
     ):
         self.repo = repo
         self.settings = settings or get_settings()
         self.discord = discord or DiscordClient(self.settings)
         self.prefilter = PrefilterService(repo=self.repo)
-        self.gemini = GeminiClient(settings=self.settings, client=genai_client)
+        self.llm = llm_client or LlmClient(settings=self.settings, genai_client=genai_client)
         self.dedup_chunk_size = max(2, dedup_chunk_size)
 
     # ── Stage 1: 게시글별 순수 추출 ───────────────────────────────────
 
-    def _build_extract_contents(self, post: RawPost, now_iso: str) -> list[Any]:
-        comments_block = "\n".join(f"- {c}" for c in post.comments[:15]) if post.comments else "(댓글 없음)"
-        urls_block = "\n".join(f"- {u}" for u in post.action_urls[:5]) if post.action_urls else "(없음)"
-
-        text_prompt = (
-            f"현재 시각(now): {now_iso}\n"
-            f"작성 시각(posted_at): {post.posted_at}\n"
-            f"출처: {post.source} (좋아요 {post.like_count}, 조회 {post.view_count}, 댓글 {post.comment_count})\n"
-            f"제목: {post.title}\n"
-            f"본문:\n{(post.content or '')[:3000]}\n\n"
-            f"외부 구매/쿠폰 링크:\n{urls_block}\n\n"
-            f"댓글 (초기 + 최신):\n{comments_block}"
-        )
-
-        contents: list[Any] = [text_prompt]
-        for img in post.images[:3]:
-            try:
-                raw_bytes = base64.b64decode(img.data_b64)
-                contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=img.mime_type))
-            except Exception as exc:
-                logger.warning("Skipping invalid encoded image for %s: %s", post.post_id, exc)
-        return contents
-
     def _extract_post_deal(self, post: RawPost, now_iso: str) -> RefinedPostResult:
-        return self.gemini.generate_structured(
-            contents=self._build_extract_contents(post, now_iso),
+        return self.llm.generate_structured(
+            prompt=build_extract_prompt(post, now_iso),
+            images=post.images,
             system_instruction=EXTRACT_SYSTEM_PROMPT,
             response_schema=RefinedPostResult,
             log_tag=f"extract:{post.post_id}",
@@ -213,7 +205,7 @@ class DealRefinerService:
 
         logger.info(
             "Stage 1 extract (%s): %s [%d imgs]",
-            self.settings.gemini_model,
+            self.llm.active_model_label,
             post.post_id,
             len(post.images),
         )
@@ -280,8 +272,8 @@ class DealRefinerService:
 
             prompt = "이번 배치에서 추출된 먹거리 할인 후보 목록:\n" + _format_candidate_chunk(chunk)
             try:
-                result = self.gemini.generate_structured(
-                    contents=prompt,
+                result = self.llm.generate_structured(
+                    prompt=prompt,
                     system_instruction=IN_BATCH_DEDUP_SYSTEM_PROMPT,
                     response_schema=InBatchDedupResult,
                     log_tag=f"in_batch_dedup:{len(chunk)}",
@@ -320,8 +312,8 @@ class DealRefinerService:
             prompt = f"[신규 배치 후보 목록]:\n{cand_block}\n\n[기존 DB ACTIVE 딜 목록]:\n{db_block}"
 
             try:
-                result = self.gemini.generate_structured(
-                    contents=prompt,
+                result = self.llm.generate_structured(
+                    prompt=prompt,
                     system_instruction=DB_DEDUP_SYSTEM_PROMPT,
                     response_schema=DbDedupResult,
                     log_tag=f"db_dedup:{len(chunk)}x{len(db_active_deals)}",

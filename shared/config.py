@@ -44,6 +44,11 @@ def configure_logging(level: int = logging.INFO) -> None:
     logging.getLogger().setLevel(level)
 
 
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+
 class Settings(BaseSettings):
     """환경변수 및 `.env` 기반 애플리케이션 설정 싱글톤."""
 
@@ -66,10 +71,13 @@ class Settings(BaseSettings):
     ingest_api_url: str = ""
     ingest_api_key: str = ""
 
-    # Gemini
+    # LLM (NVIDIA Build 1순위 + Gemini 폴백)
     google_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash-lite"
+    gemini_model: str = DEFAULT_GEMINI_MODEL
     gemini_chat_model: str = ""
+    nvidia_api_key: str = ""
+    nvidia_base_url: str = DEFAULT_NVIDIA_BASE_URL
+    nvidia_model: str = DEFAULT_NVIDIA_MODEL
 
     # Discord
     discord_webhook_url: str = ""
@@ -87,10 +95,20 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _fallback_chat_model(self) -> Settings:
+    def _apply_model_defaults(self) -> Settings:
+        if not self.gemini_model:
+            object.__setattr__(self, "gemini_model", DEFAULT_GEMINI_MODEL)
         if not self.gemini_chat_model:
             object.__setattr__(self, "gemini_chat_model", self.gemini_model)
+        if not self.nvidia_base_url:
+            object.__setattr__(self, "nvidia_base_url", DEFAULT_NVIDIA_BASE_URL)
+        if not self.nvidia_model:
+            object.__setattr__(self, "nvidia_model", DEFAULT_NVIDIA_MODEL)
         return self
+
+    @property
+    def nvidia_enabled(self) -> bool:
+        return bool(self.nvidia_api_key and self.nvidia_model.lower() != "off")
 
 
 @lru_cache(maxsize=1)

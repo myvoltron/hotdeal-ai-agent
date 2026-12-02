@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import logging
+from collections.abc import Sequence
 from typing import Any, TypeVar
 
 from google import genai
 from google.genai import types
 
 from shared.config import Settings, get_settings
+from shared.schemas import EncodedImage
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +19,7 @@ T = TypeVar("T")
 
 
 class GeminiClient:
-    """refiner · filter_learner · chat_agent가 공용으로 사용하는 Gemini 호출 래퍼."""
+    """refiner · chat_agent가 공용으로 사용하는 Gemini 폴백/호출 래퍼."""
 
     def __init__(self, settings: Settings | None = None, client: Any | None = None):
         self.settings = settings or get_settings()
@@ -40,13 +43,27 @@ class GeminiClient:
             )
         return self._client
 
+    @staticmethod
+    def _build_contents(prompt: str, images: Sequence[EncodedImage]) -> Any:
+        if not images:
+            return prompt
+        contents: list[Any] = [prompt]
+        for img in images[:3]:
+            try:
+                raw_bytes = base64.b64decode(img.data_b64)
+                contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=img.mime_type))
+            except Exception as exc:
+                logger.warning("Skipping invalid encoded image: %s", exc)
+        return contents
+
     def generate_structured(
         self,
         *,
-        contents: Any,
+        prompt: str,
         system_instruction: str,
         response_schema: type[T],
         log_tag: str,
+        images: Sequence[EncodedImage] = (),
         model: str | None = None,
     ) -> T:
         """JSON Structured Output(thinking_budget=0)을 호출합니다."""
@@ -60,6 +77,7 @@ class GeminiClient:
             thinking_config=types.ThinkingConfig(thinking_budget=0),
         )
         target_model = model or self.settings.gemini_model
+        contents = self._build_contents(prompt, images)
         response = client.models.generate_content(model=target_model, contents=contents, config=config)
         if getattr(response, "parsed", None) is not None:
             return response.parsed

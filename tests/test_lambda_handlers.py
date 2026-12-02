@@ -74,12 +74,15 @@ def _http_event(
     return event
 
 
-def test_load_ssm_secrets_populates_missing_and_caches(monkeypatch: pytest.MonkeyPatch):
+def test_load_ssm_secrets_populates_missing_and_caches(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
     reset_runtime_cache()
     monkeypatch.setenv("SSM_PARAM_PREFIX", "/hotdeal")
     monkeypatch.setenv("GOOGLE_API_KEY", "already-set")
-    for key in ("DISCORD_WEBHOOK_URL", "INGEST_API_KEY"):
-        monkeypatch.delenv(key, raising=False)
+    for key in ("NVIDIA_API_KEY", "DISCORD_WEBHOOK_URL", "INGEST_API_KEY"):
+        monkeypatch.setenv(key, "")
 
     calls: list[list[str]] = []
 
@@ -92,18 +95,23 @@ def test_load_ssm_secrets_populates_missing_and_caches(monkeypatch: pytest.Monke
                     {"Name": "/hotdeal/discord-webhook-url", "Value": "https://discord.com/api/webhooks/1/tok"},
                     {"Name": "/hotdeal/ingest-api-key", "Value": "ingest-sec"},
                 ],
-                "InvalidParameters": [],
+                "InvalidParameters": ["/hotdeal/nvidia-api-key"],
             }
 
     fake_ssm = _FakeSsm()
-    load_ssm_secrets(ssm_client=fake_ssm)
-    load_ssm_secrets(ssm_client=fake_ssm)  # warm cache -> 재호출 없음
+    with caplog.at_level(logging.INFO):
+        load_ssm_secrets(ssm_client=fake_ssm)
+        load_ssm_secrets(ssm_client=fake_ssm)  # warm cache -> 재호출 없음
 
     assert len(calls) == 1
     assert "/hotdeal/google-api-key" not in calls[0]
+    assert "/hotdeal/nvidia-api-key" in calls[0]
+    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert any("/hotdeal/nvidia-api-key" in rec.message for rec in caplog.records if rec.levelno == logging.INFO)
     cfg = get_settings()
-    assert (cfg.google_api_key, cfg.discord_webhook_url, cfg.ingest_api_key) == (
+    assert (cfg.google_api_key, cfg.nvidia_api_key, cfg.discord_webhook_url, cfg.ingest_api_key) == (
         "already-set",
+        "",
         "https://discord.com/api/webhooks/1/tok",
         "ingest-sec",
     )

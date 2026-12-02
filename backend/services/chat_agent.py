@@ -9,7 +9,7 @@ from backend.db.repository import HotdealRepository
 from backend.services.briefing import run_briefing
 from backend.services.discord_client import DiscordClient
 from backend.services.formatting import format_deals_for_tool, format_qa_response
-from backend.services.gemini_client import GeminiClient
+from backend.services.llm_client import LlmClient
 from shared.config import Settings, get_settings, now_kst
 from shared.schemas import ChatDealSelection
 
@@ -61,10 +61,11 @@ class HotdealChatService:
         repo: HotdealRepository,
         settings: Settings | None = None,
         genai_client: Any = None,
+        llm_client: LlmClient | None = None,
     ):
         self.repo = repo
         self.settings = settings or get_settings()
-        self.gemini = GeminiClient(settings=self.settings, client=genai_client)
+        self.llm = llm_client or LlmClient(settings=self.settings, genai_client=genai_client)
 
     def handle_help(self) -> str:
         return HELP_MESSAGE
@@ -98,8 +99,8 @@ class HotdealChatService:
         include_status: bool,
         log_tag: str,
     ) -> ChatDealSelection:
-        return self.gemini.generate_structured(
-            contents=(
+        return self.llm.generate_structured(
+            prompt=(
                 f"현재 시각: {now_iso}\n"
                 f"사용자 질문: {question}\n\n"
                 f"{list_header}\n{format_deals_for_tool(deals, include_status=include_status)}"
@@ -107,7 +108,7 @@ class HotdealChatService:
             system_instruction=system_prompt,
             response_schema=ChatDealSelection,
             log_tag=log_tag,
-            model=self.settings.gemini_chat_model,
+            gemini_model=self.settings.gemini_chat_model,
         )
 
     def handle_question(self, question: str) -> str:

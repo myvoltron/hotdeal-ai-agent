@@ -20,9 +20,11 @@ logger = logging.getLogger(__name__)
 
 SSM_SECRET_MAP: dict[str, str] = {
     "GOOGLE_API_KEY": "google-api-key",
+    "NVIDIA_API_KEY": "nvidia-api-key",
     "DISCORD_WEBHOOK_URL": "discord-webhook-url",
     "INGEST_API_KEY": "ingest-api-key",
 }
+OPTIONAL_SSM_ENV_KEYS: frozenset[str] = frozenset({"NVIDIA_API_KEY"})
 
 _secrets_loaded: bool = False
 _cached_repo: HotdealRepository | None = None
@@ -37,10 +39,13 @@ def get_aws_client(service: str, region: str) -> Any:
 def reset_runtime_cache() -> None:
     """단위 테스트용 모듈 캐시 초기화."""
     global _secrets_loaded, _cached_repo
+    from backend.services.llm_client import reset_nvidia_runtime_state
+
     _secrets_loaded = False
     _cached_repo = None
     get_settings.cache_clear()
     get_aws_client.cache_clear()
+    reset_nvidia_runtime_state()
 
 
 def load_ssm_secrets(*, ssm_client: Any | None = None, force: bool = False) -> None:
@@ -68,7 +73,13 @@ def load_ssm_secrets(*, ssm_client: Any | None = None, force: bool = False) -> N
             loaded += 1
 
     if invalid := resp.get("InvalidParameters"):
-        logger.warning("SSM parameters not found: %s", ", ".join(invalid))
+        optional_names = {f"{prefix}/{SSM_SECRET_MAP[k]}" for k in OPTIONAL_SSM_ENV_KEYS}
+        required_missing = [p for p in invalid if p not in optional_names]
+        optional_missing = [p for p in invalid if p in optional_names]
+        if required_missing:
+            logger.warning("SSM parameters not found: %s", ", ".join(required_missing))
+        if optional_missing:
+            logger.info("Optional SSM parameters not configured: %s", ", ".join(optional_missing))
     if loaded:
         get_settings.cache_clear()
         logger.info("Loaded %d secret(s) from SSM Parameter Store (%s).", loaded, prefix)
