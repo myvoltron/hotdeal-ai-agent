@@ -51,12 +51,15 @@ Globals:
         SSM_PARAM_PREFIX: !Ref SsmParamPrefix
 
 Resources:
-  # ── DynamoDB (4 Tables, On-Demand) ─────────────────────────────────
+  # ── DynamoDB (4 Tables + 1 GSI, Provisioned 25 RCU / 25 WCU Free Tier) ──
   PostsTable:
     Type: AWS::DynamoDB::Table
     Properties:
       TableName: posts
-      BillingMode: PAY_PER_REQUEST
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 10
+        WriteCapacityUnits: 10
       AttributeDefinitions:
         - AttributeName: post_id
           AttributeType: S
@@ -68,7 +71,10 @@ Resources:
     Type: AWS::DynamoDB::Table
     Properties:
       TableName: deals
-      BillingMode: PAY_PER_REQUEST
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 6
+        WriteCapacityUnits: 6
       AttributeDefinitions:
         - AttributeName: deal_id
           AttributeType: S
@@ -88,12 +94,18 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: 5
+            WriteCapacityUnits: 5
 
   FilterRulesTable:
     Type: AWS::DynamoDB::Table
     Properties:
       TableName: filter_rules
-      BillingMode: PAY_PER_REQUEST
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 2
+        WriteCapacityUnits: 2
       AttributeDefinitions:
         - AttributeName: rule_type
           AttributeType: S
@@ -109,7 +121,10 @@ Resources:
     Type: AWS::DynamoDB::Table
     Properties:
       TableName: crawl_sources
-      BillingMode: PAY_PER_REQUEST
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 2
+        WriteCapacityUnits: 2
       AttributeDefinitions:
         - AttributeName: source_id
           AttributeType: S
