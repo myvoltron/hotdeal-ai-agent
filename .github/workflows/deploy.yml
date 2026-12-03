@@ -89,12 +89,23 @@ jobs:
         run: make sam-build
 
       - name: Deploy to AWS
+        env:
+          DISCORD_PUBLIC_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
+          ALLOWED_DISCORD_GUILD_IDS: ${{ secrets.ALLOWED_DISCORD_GUILD_IDS }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash-lite' }}
+          NVIDIA_MODEL: ${{ vars.NVIDIA_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}
+          COLLECTOR_SCHEDULE: ${{ vars.COLLECTOR_SCHEDULE || 'cron(0,30 6-23 * * ? *)' }}
         run: |
           sam deploy \
             --stack-name hotdeal-ai-agent \
             --region "${AWS_REGION}" \
             --resolve-s3 \
             --capabilities CAPABILITY_IAM \
-            --parameter-overrides "DiscordPublicKey=${{ secrets.DISCORD_PUBLIC_KEY }}" "AllowedDiscordGuildIds=${{ secrets.ALLOWED_DISCORD_GUILD_IDS }}" "GeminiModel=${{ vars.GEMINI_MODEL || 'gemini-2.5-flash-lite' }}" "NvidiaModel=${{ vars.NVIDIA_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}" \
+            --parameter-overrides \
+              "DiscordPublicKey=\"${DISCORD_PUBLIC_KEY}\"" \
+              "AllowedDiscordGuildIds=\"${ALLOWED_DISCORD_GUILD_IDS}\"" \
+              "GeminiModel=\"${GEMINI_MODEL}\"" \
+              "NvidiaModel=\"${NVIDIA_MODEL}\"" \
+              "CollectorSchedule=\"${COLLECTOR_SCHEDULE}\"" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset
