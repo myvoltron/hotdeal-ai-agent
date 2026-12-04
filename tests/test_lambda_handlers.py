@@ -29,7 +29,7 @@ from backend.handlers.runtime import load_ssm_secrets, reset_runtime_cache
 from backend.services.chat_agent import HELP_MESSAGE, HotdealChatService
 from backend.services.discord_client import DiscordClient
 from backend.services.refiner import DealRefinerService
-from shared.config import Settings, get_settings, now_kst_iso
+from shared.config import Settings, configure_logging, get_settings, now_kst_iso
 from shared.schemas import (
     ChatDealSelection,
     DealRecord,
@@ -644,3 +644,9 @@ def test_discord_webhook_avoids_heavy_imports():
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_configure_logging_silences_httpx_token_urls():
+    configure_logging(logging.INFO)
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
