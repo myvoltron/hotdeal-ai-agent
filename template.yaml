@@ -316,7 +316,8 @@ Resources:
   DiscordWebhookFunction:
     Type: AWS::Serverless::Function
     Properties:
-      Handler: backend.handlers.lambdas.discord_webhook_handler
+      Handler: backend.handlers.discord_webhook.discord_webhook_handler
+      MemorySize: 1024
       Timeout: 10
       Environment:
         Variables:

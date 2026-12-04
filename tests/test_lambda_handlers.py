@@ -6,6 +6,8 @@ import base64
 import io
 import json
 import logging
+import subprocess
+import sys
 import time
 from typing import Any
 
@@ -16,9 +18,9 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from backend.db import HotdealRepository
 from backend.handlers.collector import collector_handler
+from backend.handlers.discord_webhook import discord_webhook_handler
 from backend.handlers.lambdas import (
     briefing_handler,
-    discord_webhook_handler,
     discord_worker_handler,
     ingest_handler,
     worker_handler,
@@ -630,3 +632,15 @@ def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkp
     r_eb = collector_handler(eb_event, **common)
     assert set(r_eb["sources"]) == {"dc_chicken", "naver_cafe"}
     assert r_eb["collected"] == 45  # dc_chicken 22건 + naver_cafe 23건 (Worker 미실행 상태)
+
+
+def test_discord_webhook_avoids_heavy_imports():
+    code = (
+        "import sys, backend.handlers.discord_webhook as m; "
+        "heavy = [p for p in ('google', 'pydantic', 'httpx', 'backend.db', 'backend.services') "
+        "if any(k == p or k.startswith(p + '.') for k in sys.modules)]; "
+        "assert not heavy, f'heavy imports loaded: {heavy}'; "
+        "assert callable(m.discord_webhook_handler)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

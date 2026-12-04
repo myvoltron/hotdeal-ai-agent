@@ -1,11 +1,10 @@
-"""AWS Lambda 진입점 5종 (Ingest API · SQS Worker · EventBridge Briefing · Discord Webhook·Worker)."""
+"""AWS Lambda 진입점 4종 (Ingest API · SQS Worker · EventBridge Briefing · Discord Worker)."""
 
 from __future__ import annotations
 
 import hmac
 import json
 import logging
-import os
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -22,18 +21,14 @@ from backend.handlers.runtime import (
     resolve_ingest_storage,
 )
 from backend.services.briefing import run_briefing
-from backend.services.chat_agent import HELP_MESSAGE, HotdealChatService
+from backend.services.chat_agent import HotdealChatService
 from backend.services.discord_client import (
-    EPHEMERAL_FLAG,
     MAX_DISCORD_QUESTION_LEN,
-    SUPPRESS_EMBEDS_FLAG,
     DiscordClient,
     is_valid_interaction_target,
-    parse_guild_ids,
-    verify_discord_signature,
 )
 from backend.services.refiner import DealRefinerService
-from shared.config import Settings, configure_logging, get_settings
+from shared.config import Settings
 from shared.schemas import (
     CrawlSourceConfig,
     IngestBatchRequest,
@@ -48,12 +43,6 @@ from shared.schemas import (
 logger = logging.getLogger(__name__)
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
-
-_DISCORD_INTERACTION_PING = 1
-_DISCORD_INTERACTION_COMMAND = 2
-_DISCORD_RESPONSE_PONG = 1
-_DISCORD_RESPONSE_CHANNEL_MESSAGE = 4
-_DISCORD_RESPONSE_DEFERRED_MESSAGE = 5
 
 
 def _extract_route(event: dict[str, Any]) -> tuple[str, str]:
@@ -228,122 +217,6 @@ def briefing_handler(
     result = run_briefing(repo or get_lambda_repository(cfg), discord or DiscordClient(cfg), settings=cfg)
     logger.info("Scheduled briefing finished: %s", result)
     return result
-
-
-def _discord_message_response(content: str, *, ephemeral: bool = False) -> dict[str, Any]:
-    flags = EPHEMERAL_FLAG if ephemeral else SUPPRESS_EMBEDS_FLAG
-    return json_response(200, {"type": _DISCORD_RESPONSE_CHANNEL_MESSAGE, "data": {"content": content, "flags": flags}})
-
-
-def _extract_command_option(data: dict[str, Any], name: str) -> str:
-    for opt in data.get("options") or []:
-        if isinstance(opt, dict) and str(opt.get("name") or "") == name:
-            return str(opt.get("value") or "").strip()
-    return ""
-
-
-def _verify_and_parse_interaction(
-    event: dict[str, Any],
-    expected_key: str,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    if not expected_key:
-        logger.error("DISCORD_PUBLIC_KEY is not configured.")
-        return None, json_response(500, {"detail": "Discord public key is not configured"})
-
-    raw_body = decode_event_body(event)
-    signature = get_header(event, "X-Signature-Ed25519")
-    timestamp = get_header(event, "X-Signature-Timestamp")
-    if not verify_discord_signature(expected_key, signature, timestamp, raw_body):
-        return None, json_response(401, {"detail": "Invalid request signature"})
-
-    try:
-        return json.loads(raw_body or "{}"), None
-    except json.JSONDecodeError:
-        return None, json_response(400, {"detail": "Invalid JSON payload"})
-
-
-def _get_webhook_settings() -> Settings:
-    """DiscordWebhookFunction 전용 경량 설정 로드 (SSM 시크릿 조회 생략)."""
-    configure_logging(logging.INFO)
-    return get_settings()
-
-
-def discord_webhook_handler(
-    event: dict[str, Any],
-    context: Any = None,
-    *,
-    settings: Settings | None = None,
-    public_key: str | None = None,
-    allowed_guild_ids: str | None = None,
-    worker_function_name: str | None = None,
-    lambda_client: Any | None = None,
-) -> dict[str, Any]:
-    """API Gateway Discord Interactions 접수 전용 Lambda (서명·서버 인가 후 즉시 응답 또는 Worker 위임)."""
-    _ = context
-    cfg = settings or _get_webhook_settings()
-
-    expected_key = (public_key if public_key is not None else cfg.discord_public_key).strip()
-    interaction, err = _verify_and_parse_interaction(event, expected_key)
-    if err or interaction is None:
-        return err  # type: ignore[return-value]
-
-    interaction_type = int(interaction.get("type") or 0)
-    if interaction_type == _DISCORD_INTERACTION_PING:
-        return json_response(200, {"type": _DISCORD_RESPONSE_PONG})
-    if interaction_type != _DISCORD_INTERACTION_COMMAND:
-        return json_response(400, {"detail": "Unsupported interaction type"})
-
-    allowed = parse_guild_ids(allowed_guild_ids if allowed_guild_ids is not None else cfg.allowed_discord_guild_ids)
-    guild_id = str(interaction.get("guild_id") or "").strip()
-    if not allowed or not guild_id or guild_id not in allowed:
-        logger.warning("Rejected Discord command from unauthorized guild_id=%s", guild_id or "(none)")
-        return _discord_message_response("접근 권한이 없습니다.", ephemeral=True)
-
-    data = interaction.get("data") or {}
-    cmd_name = str(data.get("name") or "").strip().lower()
-
-    if cmd_name in ("help", "start"):
-        return _discord_message_response(HELP_MESSAGE)
-
-    if cmd_name not in ("ask", "brief"):
-        return _discord_message_response("지원하지 않는 명령어입니다. /help를 확인해 주세요.", ephemeral=True)
-
-    question = _extract_command_option(data, "question") if cmd_name == "ask" else ""
-    if cmd_name == "ask":
-        if not question:
-            return _discord_message_response("질문 내용을 입력해 주세요.", ephemeral=True)
-        if len(question) > MAX_DISCORD_QUESTION_LEN:
-            return _discord_message_response(
-                f"질문은 {MAX_DISCORD_QUESTION_LEN}자 이하로 입력해 주세요.",
-                ephemeral=True,
-            )
-
-    target_fn = (
-        worker_function_name if worker_function_name is not None else os.getenv("DISCORD_WORKER_FUNCTION_NAME", "")
-    ).strip()
-    if not target_fn:
-        logger.error("DISCORD_WORKER_FUNCTION_NAME is not configured.")
-        return json_response(500, {"detail": "Discord worker function is not configured"})
-
-    application_id = str(interaction.get("application_id") or "").strip()
-    token = str(interaction.get("token") or "").strip()
-    if not is_valid_interaction_target(application_id, token):
-        logger.warning("Invalid interaction target metadata received for command '%s'.", cmd_name)
-        return json_response(400, {"detail": "Invalid interaction metadata"})
-
-    async_payload = {
-        "command": cmd_name,
-        "question": question,
-        "application_id": application_id,
-        "token": token,
-    }
-    lmb = lambda_client or get_aws_client("lambda", cfg.aws_region)
-    lmb.invoke(
-        FunctionName=target_fn,
-        InvocationType="Event",
-        Payload=json.dumps(async_payload, ensure_ascii=False).encode("utf-8"),
-    )
-    return json_response(200, {"type": _DISCORD_RESPONSE_DEFERRED_MESSAGE})
 
 
 def discord_worker_handler(

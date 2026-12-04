@@ -4,21 +4,38 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 
 import httpx
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from backend.handlers.discord_webhook import (
+    EPHEMERAL_FLAG,
+    MAX_DISCORD_QUESTION_LEN,
+    SIGNATURE_MAX_AGE_SECONDS,
+    SUPPRESS_EMBEDS_FLAG,
+    is_valid_interaction_target,
+    parse_guild_ids,
+    verify_discord_signature,
+)
 from shared.config import Settings, get_settings
+
+__all__ = [
+    "DISCORD_API_BASE",
+    "EPHEMERAL_FLAG",
+    "MAX_DISCORD_QUESTION_LEN",
+    "MAX_DISCORD_TEXT_LEN",
+    "SIGNATURE_MAX_AGE_SECONDS",
+    "SUPPRESS_EMBEDS_FLAG",
+    "DiscordClient",
+    "is_valid_interaction_target",
+    "parse_guild_ids",
+    "parse_webhook_urls",
+    "split_discord_chunks",
+    "verify_discord_signature",
+]
 
 logger = logging.getLogger(__name__)
 
 MAX_DISCORD_TEXT_LEN = 1900
-MAX_DISCORD_QUESTION_LEN = 500
-SIGNATURE_MAX_AGE_SECONDS = 300
-SUPPRESS_EMBEDS_FLAG = 1 << 2  # 4: 링크 미리보기(임베드) 억제
-EPHEMERAL_FLAG = 1 << 6  # 64: 본인에게만 보이는 임시 응답
 DISCORD_API_BASE = "https://discord.com/api/v10"
 _WEBHOOK_SPLIT_RE = re.compile(r"[,\n]+")
 
@@ -33,51 +50,6 @@ def parse_webhook_urls(raw: str | None) -> list[str]:
         if cleaned and cleaned not in urls:
             urls.append(cleaned)
     return urls
-
-
-def parse_guild_ids(raw: str | None) -> set[str]:
-    """쉼표 또는 줄바꿈으로 구분된 허용 Discord Guild(서버) ID 집합을 반환합니다."""
-    if not raw:
-        return set()
-    return {part.strip() for part in _WEBHOOK_SPLIT_RE.split(raw) if part.strip()}
-
-
-def is_valid_interaction_target(application_id: str, token: str) -> bool:
-    """Discord Interaction Follow-up URL에 사용될 application_id·token 형식을 검증합니다."""
-    app_id = (application_id or "").strip()
-    tok = (token or "").strip()
-    if not app_id.isdigit() or not tok:
-        return False
-    return "/" not in tok and ".." not in tok and not any(ch.isspace() for ch in tok)
-
-
-def verify_discord_signature(
-    public_key_hex: str,
-    signature_hex: str,
-    timestamp: str,
-    raw_body: str,
-    *,
-    now: float | None = None,
-    max_age_seconds: int = SIGNATURE_MAX_AGE_SECONDS,
-) -> bool:
-    """Discord Interactions Ed25519 요청 서명과 타임스탬프 신선도(기본 ±300초)를 검증합니다."""
-    if not public_key_hex or not signature_hex or not timestamp:
-        return False
-    try:
-        ts = int(timestamp.strip())
-    except ValueError:
-        return False
-
-    current_ts = time.time() if now is None else now
-    if abs(current_ts - ts) > max_age_seconds:
-        return False
-
-    try:
-        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex.strip()))
-        key.verify(bytes.fromhex(signature_hex.strip()), (timestamp + raw_body).encode("utf-8"))
-        return True
-    except (ValueError, InvalidSignature):
-        return False
 
 
 def split_discord_chunks(text: str, max_len: int = MAX_DISCORD_TEXT_LEN) -> list[str]:
