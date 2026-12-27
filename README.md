@@ -40,27 +40,31 @@ uv run pytest -q
 ```mermaid
 flowchart TD
     C["커뮤니티 수집기"] --> S["S3에 원문 저장 · SQS에 위치 전달"]
-    S --> W["Worker Lambda · 필터링 및 할인 추출"]
-    W --> D[("DynamoDB · 할인 이력")]
-    D --> B["신규 할인 브리핑"]
+    S --> W["Worker Lambda · 필터링 및 PENDING 추출"]
+    W --> D[("DynamoDB · deals (PENDING / ACTIVE / EXPIRED)")]
+    D --> M["Dedup Lambda · URL·임베딩 기반 중복 통합 및 ACTIVE 승격"]
+    M --> D
+    D --> B["Briefing Lambda · 정기(09/12/17시) 및 임계치(5건+) 브리핑"]
     D --> Q["질문에 맞는 할인 검색"]
     B --> H["디스코드 채널 Webhook"]
     Q --> A["디스코드 /ask 응답"]
 ```
 
-- **수집** — 매일 06:00부터 23:30까지 30분 간격으로 게시판을 확인합니다. 마지막 수집 시점과 기존 글 ID를 기준으로 새 글의 상세 내용을 가져오고, 이미 수집한 글은 목록에서 추천·조회·댓글 수를 갱신합니다.
-- **정제** — 차단한 작성자·제목 키워드와 짧은 잡담을 먼저 걸러냅니다. 멀티모달 LLM이 글과 이미지에서 할인 정보를 추출하면, 같은 수집 묶음과 기존 DB에서 동일한 행사를 찾아 병합합니다. NVIDIA Build를 우선 사용하고, 키가 없거나 호출에 실패하면 Gemini를 사용합니다.
-- **질의응답** — `/ask`에서 LLM은 저장된 후보 중 질문에 맞는 `deal_id`를 고릅니다. 봇은 선택된 레코드에서 마감 시각과 링크를 읽어 답변을 구성합니다.
+- **수집** — 매일 06:00부터 23:30까지 30분 간격(`:00`, `:30`)으로 게시판을 확인합니다. 마지막 수집 시점과 기존 글 ID를 기준으로 새 글의 상세 내용을 가져오고, 이미 수집한 글은 목록에서 추천·조회·댓글 수를 갱신합니다.
+- **정제(추출 계층)** — 차단한 작성자·제목 키워드와 짧은 잡담을 먼저 걸러냅니다. 멀티모달 LLM(`gemini-3.5-flash-lite`)이 글과 이미지에서 할인 정보만 추출해 유효한 딜은 `PENDING`, 이미 만료된 딜은 `EXPIRED`로 저장합니다.
+- **중복 통합(독립 계층)** — 매일 06:05부터 23:35까지 30분 간격(`:05`, `:35`)으로 `PENDING` 딜을 단독 실행으로 통합합니다. 정규화 URL 1차 병합 후 10건 소청크를 순차 누적 처리하며, `최근 6시간 ACTIVE ∪ 건별 임베딩 Top-K(gemini-embedding-2, float16 바이너리)`와 LLM 대조해 기존 딜에 병합하거나 `ACTIVE`로 승격합니다.
+- **브리핑·질의응답** — `BriefingFunction`은 정기 슬롯(09/12/17시)과 임계치 체크(`:08`, `:38`)에서 미브리핑 `ACTIVE` 딜만 발송합니다. `/ask`에서 LLM은 저장된 후보 중 질문에 맞는 `deal_id`를 고르고, 봇은 레코드에서 마감 시각과 링크를 읽어 답변을 구성합니다.
 
 <details>
-<summary>AWS Lambda 6개의 역할과 소스 코드</summary>
+<summary>AWS Lambda 7개의 역할과 소스 코드</summary>
 
 | 함수 | 호출 경로와 역할 |
 | --- | --- |
 | `CollectorFunction` | EventBridge 일정에 따라 활성 게시판을 수집하고 체크포인트를 갱신합니다. |
 | `IngestFunction` | 로컬 수집기가 HTTP API와 `X-API-Key`로 접근해 원문을 같은 S3·SQS 경로로 보냅니다. |
-| `WorkerFunction` | SQS 메시지를 받아 원문을 정제하고, 새 할인이 기준 건수에 도달하면 브리핑을 보냅니다. |
-| `BriefingFunction` | 정해진 시각에 만료된 할인을 정리하고 새 할인을 채널로 보냅니다. |
+| `WorkerFunction` | SQS 메시지를 받아 원문을 순수 추출해 `PENDING`/`EXPIRED` 상태로 저장합니다. |
+| `DedupFunction` | EventBridge 일정(`:05`, `:35`)에 따라 `PENDING` 딜을 URL·임베딩·LLM으로 통합해 `ACTIVE`로 승격합니다. |
+| `BriefingFunction` | 정기(09/12/17시) 및 임계치(`:08`, `:38`) 일정으로 만료 정리 후 미발송 `ACTIVE` 딜을 채널로 보냅니다. |
 | `DiscordWebhookFunction` | 요청 서명과 허용 서버를 확인한 뒤 `/help`에 응답하고, `/ask`와 `/brief`는 비동기로 위임합니다. |
 | `DiscordWorkerFunction` | 위임받은 명령을 처리하고 결과로 디스코드 응답을 갱신합니다. |
 
@@ -81,7 +85,6 @@ flowchart TD
 | `/hotdeal/google-api-key` | Gemini API 키 |
 | `/hotdeal/discord-webhook-url` | 브리핑을 받을 채널의 Webhook URL. 여러 채널은 쉼표로 구분합니다. |
 | `/hotdeal/ingest-api-key` | 로컬 수집기와 수집 API가 공유할 인증 키 |
-| `/hotdeal/nvidia-api-key` | NVIDIA Build API 키(선택). 생략하면 Gemini를 사용합니다. |
 
 ### 2. SAM 스택 배포
 
@@ -103,8 +106,10 @@ sam deploy --guided --region ap-northeast-2
 | --- | --- | --- |
 | Secret | `AWS_DEPLOY_ROLE_ARN` | GitHub OIDC로 맡을 배포용 IAM 역할 |
 | Secret | `DISCORD_PUBLIC_KEY`, `ALLOWED_DISCORD_GUILD_IDS` | 디스코드 서명 검증 키와 허용 서버 목록 |
-| Variable | `NVIDIA_MODEL` | 기본값은 `nvidia/nemotron-3.5-super-vl-120b-a12b`이며, `off`로 설정하면 Gemini를 사용합니다. |
-| Variable | `GEMINI_MODEL` | 기본값은 `gemini-2.5-flash-lite`입니다. |
+| Variable | `GEMINI_MODEL` | 기본값은 `gemini-3.5-flash-lite`입니다. |
+| Variable | `GEMINI_EMBEDDING_MODEL` | 기본값은 `gemini-embedding-2`입니다. |
+| Variable | `COLLECTOR_SCHEDULE` | 기본값은 `cron(0,30 6-23 * * ? *)`입니다. |
+| Variable | `DEDUP_SCHEDULE` | 기본값은 `cron(5,35 6-23 * * ? *)`입니다. |
 
 `main` 대상 PR에서 린트와 테스트를 실행합니다. `main`에 배포 대상 파일의 변경이 들어오거나 워크플로를 수동 실행하면 테스트 통과 후 배포합니다. README와 스크린샷만 바뀌면 배포를 건너뜁니다. [배포 워크플로](.github/workflows/deploy.yml)
 

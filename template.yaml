@@ -25,12 +25,16 @@ Parameters:
     Description: Crawl source filter for AWS CollectorFunction (all | dc | naver | none)
   GeminiModel:
     Type: String
-    Default: "gemini-2.5-flash-lite"
-    Description: Gemini fallback model ID for WorkerFunction and DiscordWorkerFunction
-  NvidiaModel:
+    Default: "gemini-3.5-flash-lite"
+    Description: Gemini model ID for WorkerFunction, DedupFunction, and DiscordWorkerFunction
+  GeminiEmbeddingModel:
     Type: String
-    Default: "nvidia/nemotron-3.5-super-vl-120b-a12b"
-    Description: Primary NVIDIA Build model ID (set 'off' to bypass NVIDIA and use Gemini directly)
+    Default: "gemini-embedding-2"
+    Description: Gemini embedding model ID for DedupFunction semantic similarity blocking
+  DedupSchedule:
+    Type: String
+    Default: "cron(5,35 6-23 * * ? *)"
+    Description: EventBridge schedule expression for independent PENDING->ACTIVE dedup execution (KST)
 
 Globals:
   Function:
@@ -273,7 +277,6 @@ Resources:
       Environment:
         Variables:
           GEMINI_MODEL: !Ref GeminiModel
-          NVIDIA_MODEL: !Ref NvidiaModel
       Policies:
         - !Ref SsmSecretsReadPolicy
         - DynamoDBCrudPolicy:
@@ -295,6 +298,31 @@ Resources:
             ScalingConfig:
               MaximumConcurrency: 2
 
+  DedupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: backend.handlers.lambdas.dedup_handler
+      MemorySize: 512
+      Timeout: 300
+      Environment:
+        Variables:
+          GEMINI_MODEL: !Ref GeminiModel
+          GEMINI_EMBEDDING_MODEL: !Ref GeminiEmbeddingModel
+      Policies:
+        - !Ref SsmSecretsReadPolicy
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DealsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PostsTable
+      Events:
+        ScheduledDedup:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: !Ref DedupSchedule
+            ScheduleExpressionTimezone: Asia/Seoul
+            FlexibleTimeWindow:
+              Mode: "OFF"
+
   BriefingFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -312,6 +340,15 @@ Resources:
             ScheduleExpressionTimezone: Asia/Seoul
             FlexibleTimeWindow:
               Mode: "OFF"
+            Input: '{"mode": "scheduled"}'
+        ThresholdBriefing:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(8,38 6-23 * * ? *)
+            ScheduleExpressionTimezone: Asia/Seoul
+            FlexibleTimeWindow:
+              Mode: "OFF"
+            Input: '{"mode": "threshold"}'
 
   DiscordWebhookFunction:
     Type: AWS::Serverless::Function
@@ -343,11 +380,10 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: backend.handlers.lambdas.discord_worker_handler
-      Timeout: 120
+      Timeout: 60
       Environment:
         Variables:
           GEMINI_MODEL: !Ref GeminiModel
-          NVIDIA_MODEL: !Ref NvidiaModel
       Policies:
         - !Ref SsmSecretsReadPolicy
         - DynamoDBCrudPolicy:
@@ -397,3 +433,6 @@ Outputs:
   CollectorFunctionName:
     Description: AWS Lambda collector function name for manual invocation
     Value: !Ref CollectorFunction
+  DedupFunctionName:
+    Description: AWS Lambda dedup function name for manual invocation
+    Value: !Ref DedupFunction

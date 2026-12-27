@@ -104,9 +104,10 @@ jobs:
         env:
           DISCORD_PUBLIC_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
           ALLOWED_DISCORD_GUILD_IDS: ${{ secrets.ALLOWED_DISCORD_GUILD_IDS }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash-lite' }}
-          NVIDIA_MODEL: ${{ vars.NVIDIA_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          GEMINI_EMBEDDING_MODEL: ${{ vars.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-2' }}
           COLLECTOR_SCHEDULE: ${{ vars.COLLECTOR_SCHEDULE || 'cron(0,30 6-23 * * ? *)' }}
+          DEDUP_SCHEDULE: ${{ vars.DEDUP_SCHEDULE || 'cron(5,35 6-23 * * ? *)' }}
         run: |
           sam deploy \
             --stack-name hotdeal-ai-agent \
@@ -117,7 +118,8 @@ jobs:
               "DiscordPublicKey=\"${DISCORD_PUBLIC_KEY}\"" \
               "AllowedDiscordGuildIds=\"${ALLOWED_DISCORD_GUILD_IDS}\"" \
               "GeminiModel=\"${GEMINI_MODEL}\"" \
-              "NvidiaModel=\"${NVIDIA_MODEL}\"" \
+              "GeminiEmbeddingModel=\"${GEMINI_EMBEDDING_MODEL}\"" \
               "CollectorSchedule=\"${COLLECTOR_SCHEDULE}\"" \
+              "DedupSchedule=\"${DEDUP_SCHEDULE}\"" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset
