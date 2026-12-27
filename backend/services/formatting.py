@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from itertools import batched
 from typing import Any
 
+from backend.domain import normalize_action_url
 from shared.config import now_kst, parse_iso_kst
 
 _SHORT_DEAL_TYPES: dict[str, str] = {
@@ -19,6 +20,7 @@ __all__ = [
     "default_expires_at",
     "format_briefing_messages",
     "format_deal_for_dedup",
+    "format_deal_for_embedding",
     "format_deals_for_tool",
     "format_freshness",
     "format_price",
@@ -155,14 +157,45 @@ def format_briefing_messages(
 def format_deal_for_dedup(label: str, deal: Mapping[str, Any], *, include_meta: bool = False) -> str:
     """Stage 2/3 중복 대조 프롬프트용 단일 딜 요약 라인."""
     price = format_price(deal.get("effective_price_krw")) or "가격미상"
-    name = deal.get("brand_product") or deal.get("title")
+    name = str(deal.get("brand_product") or deal.get("title") or "").strip()
     platform = deal.get("platform") or "미상"
     meta = (
         f" | 유형: {deal.get('deal_type', '확정할인')} | 좋아요: {deal.get('max_like_count', 0)}"
         if include_meta
         else ""
     )
-    return f"{label} {name} | 플랫폼: {platform} | {price}{meta} | 요약: {deal.get('summary_ko', '')}"
+    raw_title = str(deal.get("title") or "").strip()
+    title_part = f" | 원문제목: {raw_title[:60]}" if raw_title and raw_title != name else ""
+    norm_url = normalize_action_url(deal.get("action_url"))
+    url_part = f" | 링크: {norm_url[:80]}" if norm_url else ""
+    return (
+        f"{label} {name} | 플랫폼: {platform} | {price}{meta}"
+        f"{title_part}{url_part} | 요약: {deal.get('summary_ko', '')}"
+    )
+
+
+def format_deal_for_embedding(deal: Mapping[str, Any]) -> str:
+    """임베딩 벡터 생성용 안정적 텍스트 표현 (변동 메타 필드 deal_id/posted_at/like_count 제외)."""
+    parts: list[str] = []
+    platform = str(deal.get("platform") or "").strip()
+    if platform:
+        parts.append(platform)
+    brand_product = str(deal.get("brand_product") or "").strip()
+    if brand_product:
+        parts.append(brand_product)
+    title = str(deal.get("title") or "").strip()
+    if title and title != brand_product:
+        parts.append(title)
+    price = format_price(deal.get("effective_price_krw"))
+    if price:
+        parts.append(price)
+    summary = str(deal.get("summary_ko") or "").strip()
+    if summary:
+        parts.append(summary)
+    norm_url = normalize_action_url(deal.get("action_url"))
+    if norm_url:
+        parts.append(norm_url)
+    return " | ".join(parts)
 
 
 def format_qa_response(

@@ -21,12 +21,14 @@ from backend.handlers.collector import collector_handler
 from backend.handlers.discord_webhook import discord_webhook_handler
 from backend.handlers.lambdas import (
     briefing_handler,
+    dedup_handler,
     discord_worker_handler,
     ingest_handler,
     worker_handler,
 )
 from backend.handlers.runtime import load_ssm_secrets, reset_runtime_cache
 from backend.services.chat_agent import HELP_MESSAGE, HotdealChatService
+from backend.services.dedup import DealDedupService
 from backend.services.discord_client import DiscordClient
 from backend.services.refiner import DealRefinerService
 from shared.config import Settings, configure_logging, get_settings, now_kst_iso
@@ -76,14 +78,11 @@ def _http_event(
     return event
 
 
-def test_load_ssm_secrets_populates_missing_and_caches(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-):
+def test_load_ssm_secrets_populates_missing_and_caches(monkeypatch: pytest.MonkeyPatch):
     reset_runtime_cache()
     monkeypatch.setenv("SSM_PARAM_PREFIX", "/hotdeal")
     monkeypatch.setenv("GOOGLE_API_KEY", "already-set")
-    for key in ("NVIDIA_API_KEY", "DISCORD_WEBHOOK_URL", "INGEST_API_KEY"):
+    for key in ("DISCORD_WEBHOOK_URL", "INGEST_API_KEY"):
         monkeypatch.setenv(key, "")
 
     calls: list[list[str]] = []
@@ -97,23 +96,18 @@ def test_load_ssm_secrets_populates_missing_and_caches(
                     {"Name": "/hotdeal/discord-webhook-url", "Value": "https://discord.com/api/webhooks/1/tok"},
                     {"Name": "/hotdeal/ingest-api-key", "Value": "ingest-sec"},
                 ],
-                "InvalidParameters": ["/hotdeal/nvidia-api-key"],
+                "InvalidParameters": [],
             }
 
     fake_ssm = _FakeSsm()
-    with caplog.at_level(logging.INFO):
-        load_ssm_secrets(ssm_client=fake_ssm)
-        load_ssm_secrets(ssm_client=fake_ssm)  # warm cache -> 재호출 없음
+    load_ssm_secrets(ssm_client=fake_ssm)
+    load_ssm_secrets(ssm_client=fake_ssm)  # warm cache -> 재호출 없음
 
     assert len(calls) == 1
     assert "/hotdeal/google-api-key" not in calls[0]
-    assert "/hotdeal/nvidia-api-key" in calls[0]
-    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
-    assert any("/hotdeal/nvidia-api-key" in rec.message for rec in caplog.records if rec.levelno == logging.INFO)
     cfg = get_settings()
-    assert (cfg.google_api_key, cfg.nvidia_api_key, cfg.discord_webhook_url, cfg.ingest_api_key) == (
+    assert (cfg.google_api_key, cfg.discord_webhook_url, cfg.ingest_api_key) == (
         "already-set",
-        "",
         "https://discord.com/api/webhooks/1/tok",
         "ingest-sec",
     )
@@ -322,7 +316,7 @@ def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
             )
         ]
     )
-    refiner = DealRefinerService(repo=repo, discord=discord, settings=test_settings, genai_client=fake_ai)
+    refiner = DealRefinerService(repo=repo, settings=test_settings, genai_client=fake_ai)
     event = {
         "Records": [
             {"messageId": "ok-1", "body": json.dumps({"bucket": "bkt", "key": "ingest/batch1.json"})},
@@ -332,7 +326,35 @@ def test_worker_lambda_processes_s3_batch_and_reports_item_failures(
     res = worker_handler(event, settings=test_settings, repo=repo, refiner=refiner, s3_client=s3)
 
     assert res == {"batchItemFailures": [{"itemIdentifier": "bad-2"}]}
-    assert repo.get_deal("naver_cafe#701") is not None
+    assert repo.get_deal("naver_cafe#701")["status"] == "PENDING"
+    assert discord.sent == []
+
+
+def test_dedup_lambda_promotes_pending_to_active(repo: HotdealRepository, test_settings: Settings):
+    now_iso = now_kst_iso()
+    repo.save_deal(
+        DealRecord(
+            deal_id="naver_cafe#d1",
+            status="PENDING",
+            brand_product="이디야 아메리카노 50%",
+            title="이디야 아아 반값",
+            posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/d1",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+    )
+    dedup = DealDedupService(repo=repo, settings=test_settings, genai_client=FakeGenAIClient())
+    stats = dedup_handler({}, settings=test_settings, repo=repo, dedup_service=dedup)
+    assert stats == {
+        "pending_loaded": 1,
+        "expired": 0,
+        "promoted": 1,
+        "merged_in_batch": 0,
+        "merged_into_active": 0,
+    }
+    assert repo.get_deal("naver_cafe#d1")["status"] == "ACTIVE"
 
 
 def _signed_discord_event(
@@ -372,12 +394,40 @@ def test_briefing_and_discord_lambdas(
         )
     )
 
-    assert briefing_handler({}, settings=test_settings, repo=repo, discord=discord) == {
+    cfg = test_settings.model_copy(update={"briefing_threshold": 2})
+    assert briefing_handler({"mode": "threshold"}, settings=cfg, repo=repo, discord=discord) == {
         "expired": 0,
-        "briefed_deals": 1,
+        "briefed_deals": 0,
+        "sent": 0,
+    }
+    assert len(discord.sent) == 0
+
+    repo.save_deal(
+        DealRecord(
+            deal_id="naver_cafe#b2",
+            status="ACTIVE",
+            brand_product="메가커피 아메리카노 1,000원",
+            effective_price_krw=1000,
+            posted_at=now_kst_iso(),
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/b2",
+            created_at=now_kst_iso(),
+            updated_at=now_kst_iso(),
+        )
+    )
+    assert briefing_handler({"mode": "threshold"}, settings=cfg, repo=repo, discord=discord) == {
+        "expired": 0,
+        "briefed_deals": 2,
         "sent": 1,
     }
     assert len(discord.sent) == 1
+
+    # mode 미지정/scheduled 기본값은 0건일 때 skip
+    assert briefing_handler({}, settings=test_settings, repo=repo, discord=discord) == {
+        "expired": 0,
+        "briefed_deals": 0,
+        "sent": 0,
+    }
 
     priv_key = Ed25519PrivateKey.generate()
     pub_hex = priv_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
@@ -606,14 +656,14 @@ def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkp
     assert r_dry["checkpoints_advanced"] == []
     assert len(sqs.messages) == 0
 
-    # 2) 실제 실행 -> 22건을 20 + 2 2배치로 S3+SQS 적재, 기존 글 지표 갱신, 체크포인트 전진
+    # 2) 실제 실행 -> 22건을 단일 S3+SQS 배치(최대 60건 상한)로 적재, 기존 글 지표 갱신, 체크포인트 전진
     r_run = collector_handler({"source_filter": "dc"}, **common)
     assert r_run["sources"] == ["dc_chicken"]
     assert r_run["collected"] == 22
-    assert r_run["enqueued_batches"] == 2
+    assert r_run["enqueued_batches"] == 1
     assert r_run["metrics_refreshed"] == 1
     assert r_run["checkpoints_advanced"] == ["dc_chicken"]
-    assert [json.loads(m["MessageBody"])["count"] for m in sqs.messages] == [20, 2]
+    assert [json.loads(m["MessageBody"])["count"] for m in sqs.messages] == [22]
     assert repo.get_post("dc_chicken#100")["like_count"] == 12
     dc_src = next(s for s in repo.list_crawl_sources() if s["source_id"] == "dc_chicken")
     assert dc_src.get("synced_through_at") is not None

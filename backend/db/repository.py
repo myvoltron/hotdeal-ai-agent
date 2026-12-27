@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from decimal import Decimal
 from itertools import batched
 from typing import Any
@@ -217,17 +217,84 @@ class HotdealRepository:
             },
         )
 
-    def merge_duplicate_deal(self, deal_id: str, incoming: DealRecord) -> dict[str, Any] | None:
-        """N:1 중복 후보를 기존 대표 딜에 단건 GET+PUT으로 병합합니다."""
+    def merge_duplicate_deal(self, deal_id: str, incoming: DealRecord | Mapping[str, Any]) -> dict[str, Any] | None:
+        """N:1 중복 후보를 기존 대표 딜에 단건 GET+PUT으로 병합합니다 (기존 embedding 유지)."""
         existing = self.get_deal(deal_id)
         if not existing:
             return None
 
-        updates = merge_deal_fields(existing, incoming.model_dump(), updated_at=now_kst_iso())
+        incoming_data = incoming.model_dump() if isinstance(incoming, DealRecord) else dict(incoming)
+        updates = merge_deal_fields(existing, incoming_data, updated_at=now_kst_iso())
         existing.update(updates)
         cleaned = {k: v for k, v in existing.items() if v is not None}
         self.deals_table.put_item(Item=cleaned)
         return cleaned
+
+    def promote_pending_deal(
+        self,
+        deal: Mapping[str, Any],
+        *,
+        embedding: bytes | None = None,
+        updated_at: str | None = None,
+    ) -> dict[str, Any]:
+        """PENDING 딜을 ACTIVE 상태로 승격하고 임베딩 바이너리를 함께 저장합니다."""
+        item = dict(deal)
+        item["status"] = "ACTIVE"
+        item["updated_at"] = updated_at or now_kst_iso()
+        if embedding:
+            item["embedding"] = embedding
+        cleaned = {k: v for k, v in item.items() if v is not None}
+        self.deals_table.put_item(Item=cleaned)
+        return cleaned
+
+    def expire_deal(self, deal_id: str, *, updated_at: str | None = None) -> None:
+        """단건 딜의 status를 EXPIRED로 전환합니다."""
+        self.deals_table.update_item(
+            Key={"deal_id": deal_id},
+            UpdateExpression="SET #st = :expired, updated_at = :ts",
+            ExpressionAttributeNames={"#st": "status"},
+            ExpressionAttributeValues={":expired": "EXPIRED", ":ts": updated_at or now_kst_iso()},
+        )
+
+    def update_deal_embedding(self, deal_id: str, embedding: bytes) -> None:
+        """기존 ACTIVE 딜에 임베딩 바이너리를 단건 갱신합니다 (레거시 딜 지연 백필용)."""
+        if not embedding:
+            return
+        self.deals_table.update_item(
+            Key={"deal_id": deal_id},
+            UpdateExpression="SET embedding = :emb",
+            ExpressionAttributeValues={":emb": embedding},
+        )
+
+    def delete_deal(self, deal_id: str) -> None:
+        """병합 흡수된 PENDING 딜을 삭제합니다."""
+        self.deals_table.delete_item(Key={"deal_id": deal_id})
+
+    def update_post_deal_id(self, post_id: str, deal_id: str) -> None:
+        """원본 게시글(posts)의 대표 deal_id를 재연결합니다 (미존재 post_id는 무시)."""
+        try:
+            self.posts_table.update_item(
+                Key={"post_id": post_id},
+                UpdateExpression="SET deal_id = :did",
+                ConditionExpression="attribute_exists(post_id)",
+                ExpressionAttributeValues={":did": deal_id},
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return
+            raise
+
+    def get_pending_deals(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """StatusExpiresIndex(GSI)로 중복 통합 대기 중인 PENDING 딜을 오래된 순으로 조회합니다."""
+        items = list(
+            self._iter_items(
+                self.deals_table.query,
+                IndexName=STATUS_EXPIRES_INDEX,
+                KeyConditionExpression=Key("status").eq("PENDING"),
+            )
+        )
+        items.sort(key=lambda d: (str(d.get("created_at") or d.get("posted_at") or ""), str(d.get("deal_id") or "")))
+        return items if limit is None else items[:limit]
 
     def get_active_deals(
         self,
@@ -235,7 +302,7 @@ class HotdealRepository:
         keyword: str | None = None,
         only_unbriefed: bool = False,
         sort_by: str = "expires",
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[dict[str, Any]]:
         """StatusExpiresIndex(GSI)로 현재 유효한(ACTIVE & expires_at > now) 순수 핫딜을 조회합니다."""
         cutoff = now_iso or now_kst_iso()
@@ -251,11 +318,11 @@ class HotdealRepository:
             if keyword and not matches_keyword(item, keyword):
                 continue
             items.append(item)
-            if sort_by == "expires" and len(items) >= limit:
+            if sort_by == "expires" and limit is not None and len(items) >= limit:
                 return items
 
         _sort_deals(items, sort_by)
-        return items[:limit]
+        return items if limit is None else items[:limit]
 
     def expire_overdue_deals(self, now_iso: str | None = None) -> int:
         """StatusExpiresIndex에서 expires_at <= now 인 ACTIVE 항목을 EXPIRED로 전환합니다."""
@@ -293,7 +360,7 @@ class HotdealRepository:
         matched = [
             item
             for item in self._iter_items(self.deals_table.scan)
-            if matches_keyword(item, kw)
+            if item.get("status") != "PENDING" and matches_keyword(item, kw)
         ]
         matched.sort(key=lambda d: d.get("posted_at", ""), reverse=True)
         return matched[:limit]

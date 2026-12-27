@@ -1,11 +1,15 @@
-"""순수 도메인 유틸리티 (중복 제거 병합 · 키워드 매칭 · N:1 딜 병합)."""
+"""순수 도메인 유틸리티 (URL 정규화 · 임베딩 벡터 · 하이브리드 중복 후보 선별 · 키워드 매칭 · N:1 딜 병합)."""
 
 from __future__ import annotations
 
+import math
+import struct
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from shared.schemas import DealRecord
+from shared.config import parse_iso_kst
 
 _SEARCHABLE_DEAL_FIELDS: tuple[str, ...] = (
     "brand_product",
@@ -13,6 +17,146 @@ _SEARCHABLE_DEAL_FIELDS: tuple[str, ...] = (
     "summary_ko",
     "platform",
 )
+
+
+def normalize_action_url(url: str | None) -> str:
+    """http(s) 링크에서 www·끝 슬래시·utm_* 쿼리·프래그먼트를 제거해 정규화합니다."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+
+    host = parsed.netloc.lower().removeprefix("www.")
+    path = parsed.path.rstrip("/")
+    kept_query = sorted(
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if not k.lower().startswith("utm_")
+    )
+    return urlunsplit((scheme, host, path, urlencode(kept_query), ""))
+
+
+def normalize_embedding(values: Sequence[float]) -> tuple[float, ...]:
+    """벡터를 L2 정규화해 반환합니다 (빈 입력 또는 영벡터면 빈 튜플)."""
+    if not values:
+        return ()
+    floats = tuple(float(v) for v in values)
+    norm = math.sqrt(sum(v * v for v in floats))
+    if norm == 0.0:
+        return ()
+    return tuple(v / norm for v in floats)
+
+
+def pack_embedding(values: Sequence[float]) -> bytes:
+    """임베딩 벡터를 L2 정규화한 뒤 little-endian float16 바이트로 압축합니다."""
+    unit = normalize_embedding(values)
+    if not unit:
+        return b""
+    return struct.pack(f"<{len(unit)}e", *unit)
+
+
+def unpack_embedding(raw: Any) -> tuple[float, ...]:
+    """DynamoDB Binary/bytes 또는 숫자 시퀀스를 float 튜플로 복원합니다."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        buf = bytes(raw)
+        if not buf or len(buf) % 2 != 0:
+            return ()
+        return struct.unpack(f"<{len(buf) // 2}e", buf)
+    if hasattr(raw, "value"):
+        return unpack_embedding(raw.value)
+    if isinstance(raw, Sequence) and not isinstance(raw, str):
+        return tuple(float(v) for v in raw)
+    return ()
+
+
+def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+    """두 벡터의 코사인 유사도를 반환합니다 (길이 불일치 또는 빈 입력이면 0.0)."""
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = 0.0
+    norm_l = 0.0
+    norm_r = 0.0
+    for a, b in zip(left, right):
+        fa = float(a)
+        fb = float(b)
+        dot += fa * fb
+        norm_l += fa * fa
+        norm_r += fb * fb
+    if norm_l == 0.0 or norm_r == 0.0:
+        return 0.0
+    return dot / (math.sqrt(norm_l) * math.sqrt(norm_r))
+
+
+def _deal_recency_key(deal: Mapping[str, Any]) -> str:
+    return str(deal.get("created_at") or deal.get("posted_at") or "")
+
+
+def select_dedup_context_deals(
+    chunk_candidates: Sequence[tuple[Mapping[str, Any], Sequence[float]]],
+    active_deals: Sequence[tuple[Mapping[str, Any], Sequence[float]]],
+    *,
+    now_dt: datetime,
+    recent_hours: int = 6,
+    recent_cap: int = 15,
+    per_item_top_k: int = 3,
+    min_similarity: float = 0.55,
+) -> list[dict[str, Any]]:
+    """최근 시간 윈도우 ACTIVE 딜과 건별 임베딩 Top-K ACTIVE 딜의 합집합을 반환합니다."""
+    if not chunk_candidates or not active_deals:
+        return []
+
+    cutoff_dt = now_dt - timedelta(hours=recent_hours)
+    recent_matches: list[tuple[datetime, dict[str, Any]]] = []
+    for deal, _ in active_deals:
+        dt = parse_iso_kst(str(deal.get("created_at") or deal.get("posted_at") or ""))
+        if dt is not None and dt >= cutoff_dt:
+            recent_matches.append((dt, dict(deal)))
+    recent_matches.sort(key=lambda row: row[0], reverse=True)
+    recent_selected = [deal for _, deal in recent_matches[: max(0, recent_cap)]]
+
+    best_sim_by_id: dict[str, float] = {}
+    deal_by_id: dict[str, dict[str, Any]] = {}
+
+    if per_item_top_k > 0:
+        for _, cand_vec in chunk_candidates:
+            if not cand_vec:
+                continue
+            scored: list[tuple[float, str, dict[str, Any]]] = []
+            for active_deal, active_vec in active_deals:
+                if not active_vec:
+                    continue
+                sim = cosine_similarity(cand_vec, active_vec)
+                if sim >= min_similarity:
+                    did = str(active_deal.get("deal_id") or "")
+                    if did:
+                        scored.append((sim, did, dict(active_deal)))
+            scored.sort(key=lambda row: _deal_recency_key(row[2]), reverse=True)
+            scored.sort(key=lambda row: row[0], reverse=True)
+            for sim, did, deal_dict in scored[:per_item_top_k]:
+                if sim > best_sim_by_id.get(did, -1.0):
+                    best_sim_by_id[did] = sim
+                    deal_by_id[did] = deal_dict
+
+    sim_ordered = [
+        deal_by_id[did]
+        for did, _ in sorted(best_sim_by_id.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    seen: set[str] = set()
+    merged: list[dict[str, Any]] = []
+    for deal in (*sim_ordered, *recent_selected):
+        did = str(deal.get("deal_id") or "")
+        if did and did not in seen:
+            seen.add(did)
+            merged.append(deal)
+    return merged
 
 
 def merge_unique(existing: Sequence[str], incoming: Sequence[str], limit: int = 12) -> list[str]:
@@ -92,9 +236,3 @@ def merge_deal_fields(
     if updated_at is not None:
         merged["updated_at"] = updated_at
     return merged
-
-
-def merge_candidate_records(keep: DealRecord, dup: DealRecord) -> DealRecord:
-    """Stage 2 배치 내부 중복 후보 dup을 대표 후보 keep에 병합합니다."""
-    updates = merge_deal_fields(keep.model_dump(), dup.model_dump())
-    return keep.model_copy(update=updates)

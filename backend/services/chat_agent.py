@@ -10,7 +10,7 @@ from backend.handlers.discord_webhook import HELP_MESSAGE
 from backend.services.briefing import run_briefing
 from backend.services.discord_client import DiscordClient
 from backend.services.formatting import format_deals_for_tool, format_qa_response
-from backend.services.llm_client import LlmClient
+from backend.services.gemini_client import GeminiClient
 from shared.config import Settings, get_settings, now_kst
 from shared.schemas import ChatDealSelection
 
@@ -51,11 +51,10 @@ class HotdealChatService:
         repo: HotdealRepository,
         settings: Settings | None = None,
         genai_client: Any = None,
-        llm_client: LlmClient | None = None,
     ):
         self.repo = repo
         self.settings = settings or get_settings()
-        self.llm = llm_client or LlmClient(settings=self.settings, genai_client=genai_client)
+        self.gemini = GeminiClient(settings=self.settings, client=genai_client)
 
     def handle_help(self) -> str:
         return HELP_MESSAGE
@@ -87,9 +86,8 @@ class HotdealChatService:
         system_prompt: str,
         list_header: str,
         include_status: bool,
-        log_tag: str,
     ) -> ChatDealSelection:
-        return self.llm.generate_structured(
+        return self.gemini.generate_structured(
             prompt=(
                 f"현재 시각: {now_iso}\n"
                 f"사용자 질문: {question}\n\n"
@@ -97,8 +95,8 @@ class HotdealChatService:
             ),
             system_instruction=system_prompt,
             response_schema=ChatDealSelection,
-            log_tag=log_tag,
-            gemini_model=self.settings.gemini_chat_model,
+            model=self.settings.gemini_chat_model,
+            thinking_level="minimal",
         )
 
     def handle_question(self, question: str) -> str:
@@ -115,7 +113,6 @@ class HotdealChatService:
             system_prompt=QA_ACTIVE_SYSTEM_PROMPT,
             list_header="[현재 진행 중인 할인 목록]",
             include_status=False,
-            log_tag="qa:active",
         )
 
         past_kw = (selection.past_search_keyword or "").strip()
@@ -132,7 +129,6 @@ class HotdealChatService:
                 system_prompt=QA_PAST_SYSTEM_PROMPT,
                 list_header=f"[과거 포함 할인 이력 목록 (검색어: {past_kw})]",
                 include_status=True,
-                log_tag=f"qa:past:{past_kw}",
             )
             picked_past = self._pick_deals(past_selection.deal_ids, past_by_id)
             return format_qa_response(past_selection.intro, picked_past, now=current, include_status=True)

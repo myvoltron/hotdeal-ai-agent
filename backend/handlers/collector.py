@@ -17,7 +17,6 @@ from backend.handlers.runtime import (
 )
 from collector.base import BaseCollector
 from collector.runner import (
-    DEFAULT_INGEST_BATCH_SIZE,
     SourceSyncResult,
     build_collector,
     matches_source_filter,
@@ -27,6 +26,9 @@ from shared.config import Settings
 from shared.schemas import CrawlSourceConfig, IngestBatchRequest
 
 logger = logging.getLogger(__name__)
+
+# AWS 내부 수집기는 S3 Claim-Check를 사용하므로 1회 수집분을 1개 배치(최대 60건)로 묶어 SQS 적재 오버헤드를 줄임
+COLLECTOR_S3_BATCH_SIZE = 60
 
 
 def _resolve_source_filter(payload_ev: dict[str, Any], source_filter: str | None) -> str:
@@ -76,7 +78,7 @@ def _commit_collection_results(
         if not target_bucket or not target_queue:
             raise RuntimeError("INGEST_BUCKET_NAME or INGEST_QUEUE_URL is not configured.")
 
-        for posts_chunk in batched(all_posts, DEFAULT_INGEST_BATCH_SIZE):
+        for posts_chunk in batched(all_posts, COLLECTOR_S3_BATCH_SIZE):
             batch = IngestBatchRequest(posts=list(posts_chunk))
             key = enqueue_ingest_batch(
                 batch,

@@ -1,4 +1,4 @@
-"""AWS Lambda 진입점 4종 (Ingest API · SQS Worker · EventBridge Briefing · Discord Worker)."""
+"""AWS Lambda 진입점 5종 (Ingest API · SQS Worker · Dedup · Briefing · Discord Worker)."""
 
 from __future__ import annotations
 
@@ -20,8 +20,9 @@ from backend.handlers.runtime import (
     json_response,
     resolve_ingest_storage,
 )
-from backend.services.briefing import run_briefing
+from backend.services.briefing import run_briefing, run_threshold_briefing
 from backend.services.chat_agent import HotdealChatService
+from backend.services.dedup import DealDedupService
 from backend.services.discord_client import (
     MAX_DISCORD_QUESTION_LEN,
     DiscordClient,
@@ -180,11 +181,11 @@ def worker_handler(
     refiner: DealRefinerService | None = None,
     s3_client: Any | None = None,
 ) -> dict[str, list[dict[str, str]]]:
-    """SQS 트리거 정제 워커 Lambda (S3 Claim-Check 로드 -> DealRefinerService.process_batch)."""
+    """SQS 트리거 순수 추출 워커 Lambda (S3 Claim-Check 로드 -> PENDING/EXPIRED 저장)."""
     _ = context
     cfg = settings or get_runtime_settings()
     active_repo = repo or get_lambda_repository(cfg)
-    active_refiner = refiner or DealRefinerService(repo=active_repo, discord=DiscordClient(cfg), settings=cfg)
+    active_refiner = refiner or DealRefinerService(repo=active_repo, settings=cfg)
     s3 = s3_client or get_aws_client("s3", cfg.aws_region)
 
     failures: list[dict[str, str]] = []
@@ -203,6 +204,24 @@ def worker_handler(
     return {"batchItemFailures": failures}
 
 
+def dedup_handler(
+    event: dict[str, Any],
+    context: Any = None,
+    *,
+    settings: Settings | None = None,
+    repo: HotdealRepository | None = None,
+    dedup_service: DealDedupService | None = None,
+) -> dict[str, int]:
+    """EventBridge Scheduler 독립 중복 통합 Lambda (PENDING -> ACTIVE 승격·병합)."""
+    _ = (event, context)
+    cfg = settings or get_runtime_settings()
+    active_repo = repo or get_lambda_repository(cfg)
+    active_dedup = dedup_service or DealDedupService(repo=active_repo, settings=cfg)
+    result = active_dedup.run()
+    logger.info("Scheduled dedup finished: %s", result)
+    return result
+
+
 def briefing_handler(
     event: dict[str, Any],
     context: Any = None,
@@ -211,11 +230,23 @@ def briefing_handler(
     repo: HotdealRepository | None = None,
     discord: Any | None = None,
 ) -> dict[str, int]:
-    """EventBridge Scheduler 정기 브리핑 Lambda (09:00 / 12:00 / 17:00 KST)."""
-    _ = (event, context)
+    """EventBridge Scheduler 브리핑 Lambda (mode=scheduled | mode=threshold)."""
+    _ = context
     cfg = settings or get_runtime_settings()
-    result = run_briefing(repo or get_lambda_repository(cfg), discord or DiscordClient(cfg), settings=cfg)
-    logger.info("Scheduled briefing finished: %s", result)
+    active_repo = repo or get_lambda_repository(cfg)
+    active_discord = discord or DiscordClient(cfg)
+    payload_ev = event if isinstance(event, dict) else {}
+    mode = str(payload_ev.get("mode") or "scheduled").strip().lower()
+
+    if mode == "threshold":
+        result = run_threshold_briefing(active_repo, active_discord, settings=cfg) or {
+            "expired": 0,
+            "briefed_deals": 0,
+            "sent": 0,
+        }
+    else:
+        result = run_briefing(active_repo, active_discord, settings=cfg)
+    logger.info("Briefing (%s) finished: %s", mode, result)
     return result
 
 

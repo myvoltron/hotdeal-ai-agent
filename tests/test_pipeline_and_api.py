@@ -1,19 +1,23 @@
-"""posts + deals 2-테이블 정제 파이프라인, N:1 중복 병합, 1:1 추출, 브리핑·Q&A 통합 테스트 (실제 DynamoDB via moto)."""
+"""3계층 파이프라인(Worker 추출 -> Dedup 통합·임베딩 -> Briefing 발송) 및 Q&A 통합 테스트."""
 
 from __future__ import annotations
 
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
+from boto3.dynamodb.types import Binary
 
 from backend.db import HotdealRepository
 from backend.db.client import get_dynamodb_resource
+from backend.domain import cosine_similarity, pack_embedding, unpack_embedding
 from backend.services.briefing import run_briefing, run_threshold_briefing
 from backend.services.chat_agent import HotdealChatService
-from backend.services.gemini_client import GeminiClient
+from backend.services.dedup import DealDedupService
+from backend.services.formatting import format_deal_for_dedup
+from backend.services.gemini_client import GeminiClient, _build_thinking_config
 from backend.services.refiner import DealRefinerService
-from shared.config import KST, Settings, now_kst_iso
+from shared.config import KST, Settings, now_kst, now_kst_iso
 from shared.schemas import (
     ChatDealSelection,
     DbDedupMatch,
@@ -28,7 +32,13 @@ from shared.schemas import (
 from tests.conftest import FakeDiscord, FakeGenAIClient
 
 
-def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, discord: FakeDiscord):
+def _unit_vec(idx: int, dim: int = 8) -> list[float]:
+    vec = [0.0] * dim
+    vec[idx % dim] = 1.0
+    return vec
+
+
+def test_3layer_extract_pending_dedup_and_active_merge(repo: HotdealRepository, discord: FakeDiscord):
     now_iso = now_kst_iso()
     fake_ai = FakeGenAIClient(
         responses=[
@@ -56,9 +66,8 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, disco
                 expires_at="2099-12-31T23:59:59+09:00",
                 summary_ko="배라 쿼터 9,900원 추가 팁",
             ),
-            # Batch 1 Stage 2: 배치 내부 통합 -> index 1을 index 0에 병합!
+            # Dedup Run 1: 청크 내부 통합 -> index 1을 index 0에 병합 후 ACTIVE 승격!
             InBatchDedupResult(groups=[InBatchMergeGroup(keep_index=0, merge_indices=[1])]),
-            # (Batch 1 Stage 3: DB에 기존 ACTIVE가 0건이므로 LLM 호출 생략!)
             # Batch 2 Stage 1: post3 추출 (세 번째 배라 중복 글)
             RefinedPostResult(
                 is_deal=True,
@@ -70,12 +79,12 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, disco
                 expires_at="2099-12-31T23:59:59+09:00",
                 summary_ko="배라 토스 만원할인",
             ),
-            # (Batch 2 Stage 2: 후보 1건이므로 스킵!)
-            # Batch 2 Stage 3: 기존 DB ACTIVE 딜(naver_cafe#225032)과 매칭!
+            # Dedup Run 2: 기존 DB ACTIVE 딜(naver_cafe#225032)과 매칭!
             DbDedupResult(matches=[DbDedupMatch(candidate_index=0, existing_deal_id="naver_cafe#225032")]),
         ]
     )
-    service = DealRefinerService(repo=repo, discord=discord, genai_client=fake_ai)
+    refiner = DealRefinerService(repo=repo, genai_client=fake_ai)
+    dedup = DealDedupService(repo=repo, genai_client=fake_ai)
 
     chatter = RawPost(
         source="dc_chicken",
@@ -106,24 +115,42 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, disco
         like_count=50,
     )
 
-    # Batch 1 실행: 잡담 1건 스킵 + 배라 2건 Stage 2에서 1건으로 통합 저장
-    res1 = service.process_batch([chatter, post1, post2])
+    # 1) Worker 추출: 잡담 1건 스킵 + 배라 2건 PENDING 저장 (브리핑·중복제거 아직 안 함)
+    res1 = refiner.process_batch([chatter, post1, post2])
     assert res1["skipped"] == 1
-    assert res1["created"] == 1
-    assert res1["merged"] == 1
-    assert len(repo.get_active_deals()) == 1
-    # Stage 1 프롬프트에 기존 ACTIVE 목록이 섞이지 않았는지 확인
+    assert res1["created"] == 2
+    assert res1["pending"] == 2
+    assert res1["expired"] == 0
+    assert len(repo.get_pending_deals()) == 2
+    assert len(repo.get_active_deals()) == 0
+    assert len(discord.sent) == 0
     assert "[현재 ACTIVE 딜 목록" not in str(fake_ai.calls[0]["contents"][0])
 
+    # 2) Dedup 실행 1: PENDING 2건 -> 1건 통합 승격, 흡수된 PENDING 삭제, posts.deal_id 재연결
+    dedup1 = dedup.run()
+    assert dedup1 == {
+        "pending_loaded": 2,
+        "expired": 0,
+        "promoted": 1,
+        "merged_in_batch": 1,
+        "merged_into_active": 0,
+    }
+    assert repo.get_pending_deals() == []
+    assert repo.get_deal("naver_cafe#225069") is None
+    assert len(repo.get_active_deals()) == 1
+
     deal = repo.get_deal("naver_cafe#225032")
+    assert deal["status"] == "ACTIVE"
     assert deal["mention_count"] == 2
     assert deal["max_like_count"] == 50
     assert deal["action_url"] == "https://toss.im/event/br"
     assert "미참여 매장 많음 주의" in deal["conditions"]
+    assert isinstance(deal["embedding"], Binary)
+    assert len(unpack_embedding(deal["embedding"])) == 4
     assert repo.get_post("naver_cafe#225032")["deal_id"] == "naver_cafe#225032"
     assert repo.get_post("naver_cafe#225069")["deal_id"] == "naver_cafe#225032"
 
-    # Batch 2 실행: 기존 글(post1)은 0원 지표 갱신 + 신규 중복 글(post3)은 Stage 3에서 기존 DB 딜에 병합!
+    # 3) Batch 2 Worker: 기존 글(post1)은 0원 지표 갱신 + 신규 글(post3)은 PENDING 저장
     post1_updated = post1.model_copy(update={"like_count": 65})
     post3 = RawPost(
         source="dc_chicken",
@@ -134,59 +161,432 @@ def test_3stage_batch_in_batch_dedup_and_db_dedup(repo: HotdealRepository, disco
         posted_at=now_iso,
         like_count=20,
     )
-    res2 = service.process_batch([post1_updated, post3])
+    res2 = refiner.process_batch([post1_updated, post3])
     assert res2["metrics_updated"] == 1
-    assert res2["created"] == 0
-    assert res2["merged"] == 1
+    assert res2["pending"] == 1
+    assert repo.get_deal("dc_chicken#777")["status"] == "PENDING"
+
+    # 4) Dedup 실행 2: PENDING(post3) -> 기존 ACTIVE(naver_cafe#225032)에 병합 + PENDING 삭제 + post 재연결
+    dedup2 = dedup.run()
+    assert dedup2["merged_into_active"] == 1
+    assert dedup2["promoted"] == 0
+    assert repo.get_deal("dc_chicken#777") is None
+    assert repo.get_pending_deals() == []
     assert len(repo.get_active_deals()) == 1
 
     merged_deal = repo.get_deal("naver_cafe#225032")
     assert merged_deal["mention_count"] == 3
     assert merged_deal["max_like_count"] == 65
     assert "아무맛이나 선택 가능" in merged_deal["conditions"]
+    assert isinstance(merged_deal["embedding"], Binary)
     assert repo.get_post("dc_chicken#777")["deal_id"] == "naver_cafe#225032"
 
 
-def test_stage2_and_stage3_respect_chunk_size_cap(repo: HotdealRepository, discord: FakeDiscord):
-    now_iso = now_kst_iso()
+def test_dedup_chunk_sequential_in_memory_promotion(repo: HotdealRepository):
+    now = now_kst()
+    now_iso = now.isoformat(timespec="seconds")
 
-    # dedup_chunk_size=2 로 설정해 4개 후보가 2개씩 2청크로 분할 호출되는지 검증
+    # chunk_size=2: [청크1: d1(교촌), d2(BHC)] / [청크2: d3(BBQ), d4(교촌-동일행사)]
+    for idx, (did, bp, offset_sec) in enumerate(
+        [
+            ("dc_chicken#1", "교촌 허니콤보 반값", 1),
+            ("dc_chicken#2", "BHC 뿌링클 할인", 2),
+            ("dc_chicken#3", "BBQ 황올 할인", 3),
+            ("dc_chicken#4", "교촌 허니콤보 50% 쿠폰", 4),
+        ],
+        start=1,
+    ):
+        ts = (now + timedelta(seconds=offset_sec)).isoformat(timespec="seconds")
+        repo.save_deal(
+            DealRecord(
+                deal_id=did,
+                status="PENDING",
+                brand_product=bp,
+                title=bp,
+                source_post_ids=[did],
+                posted_at=ts,
+                expires_at="2099-12-31T23:59:59+09:00",
+                post_url=f"https://example.com/{idx}",
+                created_at=ts,
+                updated_at=ts,
+            )
+        )
+
+    def _embed(text: str) -> list[float]:
+        if "교촌" in text:
+            return _unit_vec(0)
+        if "BHC" in text:
+            return _unit_vec(1)
+        return _unit_vec(2)
+
     fake_ai = FakeGenAIClient(
         responses=[
-            *[
-                RefinedPostResult(
-                    is_deal=True,
-                    status="ACTIVE",
-                    brand_product=f"브랜드{i} 할인",
-                    effective_price_krw=1000 * i,
-                    expires_at="2099-12-31T23:59:59+09:00",
-                    summary_ko=f"요약 {i}",
-                )
-                for i in range(1, 5)
-            ],
+            # 청크 1 내부 통합 -> 중복 없음 (둘 다 메모리 ACTIVE 풀로 승격됨)
             InBatchDedupResult(groups=[]),
+            # 청크 2 내부 통합 -> 중복 없음
             InBatchDedupResult(groups=[]),
+            # 청크 2 DB 대조 -> 방금 청크 1이 승격한 dc_chicken#1과 dc_chicken#4를 매칭!
+            DbDedupResult(matches=[DbDedupMatch(candidate_index=1, existing_deal_id="dc_chicken#1")]),
+        ],
+        embed_fn=_embed,
+    )
+    dedup = DealDedupService(repo=repo, genai_client=fake_ai, chunk_size=2)
+    stats = dedup.run(now=now + timedelta(seconds=10))
+
+    assert stats == {
+        "pending_loaded": 4,
+        "expired": 0,
+        "promoted": 3,
+        "merged_in_batch": 0,
+        "merged_into_active": 1,
+    }
+    assert repo.get_pending_deals() == []
+    assert repo.get_deal("dc_chicken#4") is None
+    assert repo.get_deal("dc_chicken#1")["mention_count"] == 2
+    assert len(repo.get_active_deals(now_iso=now_iso, limit=None)) == 3
+    # 청크 2 DB 대조 프롬프트에 청크 1에서 승격된 dc_chicken#1이 포함되어야 함
+    assert "dc_chicken#1" in fake_ai.calls[2]["contents"]
+
+
+def test_dedup_respects_per_item_topk_and_6h_recent_window_and_skips_unrelated(repo: HotdealRepository):
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=KST)
+    old_ts = (now - timedelta(days=3)).isoformat(timespec="seconds")
+    recent_ts = (now - timedelta(hours=2)).isoformat(timespec="seconds")
+
+    # 1) 60건의 오래된 ACTIVE 딜 적재 (rank 55에 신한 스벅 1+1, rank 56에 투썸 1+1)
+    for deal_id, bp, vec in (
+        ("naver_cafe#226019", "스타벅스 아메리카노 1+1", _unit_vec(1)),
+        ("naver_cafe#226020", "투썸플레이스 케이크 50%", _unit_vec(2)),
+    ):
+        repo.promote_pending_deal(
+            DealRecord(
+                deal_id=deal_id,
+                status="PENDING",
+                brand_product=bp,
+                title=bp,
+                posted_at=old_ts,
+                expires_at="2099-12-31T23:59:59+09:00",
+                post_url=f"https://example.com/{deal_id}",
+                created_at=old_ts,
+                updated_at=old_ts,
+            ).model_dump(),
+            embedding=pack_embedding(vec),
+            updated_at=old_ts,
+        )
+
+    for i in range(1, 59):
+        ts = (now - timedelta(days=2) + timedelta(minutes=i)).isoformat(timespec="seconds")
+        repo.promote_pending_deal(
+            DealRecord(
+                deal_id=f"dc_chicken#old{i}",
+                status="PENDING",
+                brand_product=f"오래된딜{i}",
+                title=f"오래된딜{i}",
+                posted_at=ts,
+                expires_at="2099-12-31T23:59:59+09:00",
+                post_url=f"https://example.com/old{i}",
+                created_at=ts,
+                updated_at=ts,
+            ).model_dump(),
+            embedding=pack_embedding(_unit_vec(0)),
+            updated_at=ts,
+        )
+
+    # 2) 최근 6시간 이내 암호문 제목 ACTIVE 딜 (벡터 직교지만 최근 윈도우로 반드시 포함돼야 함)
+    repo.promote_pending_deal(
+        DealRecord(
+            deal_id="dc_chicken#recent_cryptic",
+            status="PENDING",
+            brand_product="해피포인트 수향미밥 24개 2천원",
+            title="해피포인트앱 2천원에 수향미밥 24개준다",
+            posted_at=recent_ts,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/recent",
+            created_at=recent_ts,
+            updated_at=recent_ts,
+        ).model_dump(),
+        embedding=pack_embedding(_unit_vec(3)),
+        updated_at=recent_ts,
+    )
+
+    # PENDING 2건: 서로 다른 장기 브랜드 (건별 Top-K로 둘 다 보장돼야 함)
+    for pid, bp in (
+        ("dc_chicken#p_sbux", "스벅 아아 1+1"),
+        ("dc_chicken#p_twosome", "투썸 케이크 반값"),
+    ):
+        repo.save_deal(
+            DealRecord(
+                deal_id=pid,
+                status="PENDING",
+                brand_product=bp,
+                title=bp,
+                posted_at=now.isoformat(timespec="seconds"),
+                expires_at="2099-12-31T23:59:59+09:00",
+                post_url=f"https://example.com/{pid}",
+                created_at=now.isoformat(timespec="seconds"),
+                updated_at=now.isoformat(timespec="seconds"),
+            )
+        )
+
+    def _embed(text: str) -> list[float]:
+        if "스벅" in text or "스타벅스" in text:
+            return _unit_vec(1)
+        if "투썸" in text:
+            return _unit_vec(2)
+        if "완전신규" in text:
+            return _unit_vec(7)
+        return _unit_vec(0)
+
+    fake_ai = FakeGenAIClient(
+        responses=[
+            InBatchDedupResult(groups=[]),
+            DbDedupResult(
+                matches=[
+                    DbDedupMatch(candidate_index=0, existing_deal_id="naver_cafe#226019"),
+                    DbDedupMatch(candidate_index=1, existing_deal_id="naver_cafe#226020"),
+                ]
+            ),
+        ],
+        embed_fn=_embed,
+    )
+    dedup = DealDedupService(repo=repo, genai_client=fake_ai, per_item_top_k=1)
+    stats = dedup.run(now=now)
+    assert stats["merged_into_active"] == 2
+    assert stats["promoted"] == 0
+
+    db_prompt = fake_ai.calls[1]["contents"]
+    assert "naver_cafe#226019" in db_prompt
+    assert "naver_cafe#226020" in db_prompt
+    # 최근 6시간 윈도우로 직교 벡터의 최근 딜도 함께 전달됨
+    assert "dc_chicken#recent_cryptic" in db_prompt
+
+    # 3) 최근 6시간 ACTIVE가 없고 모든 ACTIVE와 벡터가 직교인 신규 브랜드 -> Stage 3 LLM 호출 스킵!
+    later = now + timedelta(hours=10)
+    repo.save_deal(
+        DealRecord(
+            deal_id="dc_chicken#p_brand_new",
+            status="PENDING",
+            brand_product="완전신규도넛 50% 할인",
+            title="완전신규도넛 반값",
+            posted_at=later.isoformat(timespec="seconds"),
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/new",
+            created_at=later.isoformat(timespec="seconds"),
+            updated_at=later.isoformat(timespec="seconds"),
+        )
+    )
+    calls_before = len(fake_ai.calls)
+    stats_skip = dedup.run(now=later)
+    assert stats_skip["promoted"] == 1
+    assert len(fake_ai.calls) == calls_before  # LLM 호출 0회 (즉시 ACTIVE 승격)
+
+
+def test_dedup_lazy_backfills_legacy_active_embeddings_and_preserves_on_merge(repo: HotdealRepository):
+    now = now_kst()
+    now_iso = now.isoformat(timespec="seconds")
+
+    # embedding 없는 레거시 ACTIVE 딜 저장
+    repo.save_deal(
+        DealRecord(
+            deal_id="naver_cafe#legacy1",
+            status="ACTIVE",
+            brand_product="버거킹 와퍼 50% 할인",
+            title="버거킹 와퍼 반값",
+            source_post_ids=["naver_cafe#legacy1"],
+            posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/legacy1",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+    )
+    assert repo.get_deal("naver_cafe#legacy1").get("embedding") is None
+
+    # 신규 PENDING 딜 추가
+    repo.save_deal(
+        DealRecord(
+            deal_id="dc_chicken#bk2",
+            status="PENDING",
+            brand_product="버거킹 와퍼 반값 쿠폰",
+            title="버거킹 와퍼 50%",
+            source_post_ids=["dc_chicken#bk2"],
+            posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/bk2",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+    )
+
+    fake_ai = FakeGenAIClient(
+        responses=[DbDedupResult(matches=[DbDedupMatch(candidate_index=0, existing_deal_id="naver_cafe#legacy1")])],
+        embed_fn=lambda _: [0.3, 0.4, 0.5, 0.6],
+    )
+    dedup = DealDedupService(repo=repo, genai_client=fake_ai)
+    stats = dedup.run(now=now)
+
+    assert stats["merged_into_active"] == 1
+    legacy = repo.get_deal("naver_cafe#legacy1")
+    assert legacy["mention_count"] == 2
+    assert isinstance(legacy["embedding"], Binary)
+    restored = unpack_embedding(legacy["embedding"])
+    assert len(restored) == 4
+    assert cosine_similarity(restored, [0.3, 0.4, 0.5, 0.6]) == pytest.approx(1.0, rel=1e-3)
+
+
+def test_expired_pending_and_search_past_excludes_pending(repo: HotdealRepository):
+    now = now_kst()
+    now_iso = now.isoformat(timespec="seconds")
+
+    # 1) Stage 1에서 이미 만료된 딜 -> PENDING 대신 즉시 EXPIRED 저장
+    fake_ai = FakeGenAIClient(
+        responses=[
+            RefinedPostResult(
+                is_deal=True,
+                status="EXPIRED",
+                brand_product="마감된 치킨 쿠폰",
+                expires_at="2020-01-01T10:00:00+09:00",
+                summary_ko="이미 종료된 딜",
+            )
         ]
     )
-    service = DealRefinerService(repo=repo, discord=discord, genai_client=fake_ai, dedup_chunk_size=2)
-    posts = [
-        RawPost(
-            source="naver_cafe",
-            source_post_id=str(i),
-            title=f"브랜드{i} 1000원 할인",
-            content="할인 정보",
-            post_url=f"https://example.com/{i}",
+    refiner = DealRefinerService(repo=repo, genai_client=fake_ai)
+    res = refiner.process_batch(
+        [
+            RawPost(
+                source="dc_chicken",
+                source_post_id="exp1",
+                title="치킨 할인 종료됨",
+                content="끝남",
+                post_url="https://example.com/exp1",
+                posted_at=now_iso,
+            )
+        ]
+    )
+    assert res["created"] == 1
+    assert res["expired"] == 1
+    assert res["pending"] == 0
+    assert repo.get_deal("dc_chicken#exp1")["status"] == "EXPIRED"
+
+    # 2) 아직 유효한 PENDING 딜은 search_past_deals에서 제외돼야 함
+    repo.save_deal(
+        DealRecord(
+            deal_id="dc_chicken#pend_valid",
+            status="PENDING",
+            brand_product="네네치킨 특가",
+            title="네네치킨 할인",
             posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/pend_valid",
+            created_at=now_iso,
+            updated_at=now_iso,
         )
-        for i in range(1, 5)
-    ]
-    res = service.process_batch(posts)
-    assert res["created"] == 4
-    # Stage 1(4회) + Stage 2(4건 / 청크2 = 2회) + Stage 3(DB 비어서 0회) = 총 6회 호출
-    assert len(fake_ai.calls) == 6
+    )
+    assert repo.search_past_deals("네네치킨") == []
+
+    # 3) 기한이 지난 PENDING 딜은 Dedup 실행 시 ACTIVE 승격 없이 EXPIRED 전환
+    repo.save_deal(
+        DealRecord(
+            deal_id="dc_chicken#pend_old",
+            status="PENDING",
+            brand_product="지난 쿠폰",
+            title="지난 쿠폰",
+            posted_at="2020-01-01T09:00:00+09:00",
+            expires_at="2020-01-01T21:00:00+09:00",
+            post_url="https://example.com/pend_old",
+            created_at="2020-01-01T09:00:00+09:00",
+            updated_at="2020-01-01T09:00:00+09:00",
+        )
+    )
+    dedup = DealDedupService(repo=repo, genai_client=FakeGenAIClient())
+    stats = dedup.run(now=now)
+    assert stats["expired"] == 1
+    assert stats["promoted"] == 1
+    assert repo.get_deal("dc_chicken#pend_old")["status"] == "EXPIRED"
+    assert repo.get_deal("dc_chicken#pend_valid")["status"] == "ACTIVE"
+    assert len(repo.search_past_deals("네네치킨")) == 1
 
 
-def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, discord: FakeDiscord):
+def test_deterministic_url_dedup_in_pending_and_against_active(repo: HotdealRepository):
+    now_iso = now_kst_iso()
+    fake_ai = FakeGenAIClient(
+        responses=[
+            # Batch 1: 동일 action_url(UTM/끝 슬래시 차이) 2건 추출 -> Dedup URL 1차 병합으로 LLM 0회!
+            RefinedPostResult(
+                is_deal=True,
+                status="ACTIVE",
+                brand_product="키링 배민 5,000원 쿠폰",
+                platform="배달의민족",
+                action_url="https://agentic.shopport.ai/keyring/gift/FHnaMmJmSe?utm_source=dc",
+                expires_at="2099-12-31T23:59:59+09:00",
+                summary_ko="배민 5천원권 링크",
+            ),
+            RefinedPostResult(
+                is_deal=True,
+                status="ACTIVE",
+                brand_product="배민 5천원 공짜",
+                platform="키링 앱",
+                action_url="https://www.agentic.shopport.ai/keyring/gift/FHnaMmJmSe/",
+                expires_at="2099-12-31T23:59:59+09:00",
+                summary_ko="배민 5천원 공짜 쿠폰",
+            ),
+            # Batch 2: 같은 링크로 또 유입 -> Dedup URL 1차 매칭으로 LLM 0회!
+            RefinedPostResult(
+                is_deal=True,
+                status="ACTIVE",
+                brand_product="키링 5천원",
+                platform="배민",
+                action_url="https://agentic.shopport.ai/keyring/gift/FHnaMmJmSe?utm_medium=share",
+                expires_at="2099-12-31T23:59:59+09:00",
+                summary_ko="배민 키링 5천원",
+            ),
+        ]
+    )
+    refiner = DealRefinerService(repo=repo, genai_client=fake_ai)
+    dedup = DealDedupService(repo=repo, genai_client=fake_ai)
+
+    p1 = RawPost(
+        source="dc_chicken",
+        source_post_id="1001",
+        title="키링 배민 5000원",
+        post_url="https://gall.dcinside.com/1001",
+        posted_at=now_iso,
+        like_count=5,
+    )
+    p2 = RawPost(
+        source="dc_chicken",
+        source_post_id="1002",
+        title="키링 5천원 꿀팁",
+        post_url="https://gall.dcinside.com/1002",
+        posted_at=now_iso,
+        like_count=20,
+    )
+    refiner.process_batch([p1, p2])
+    d1 = dedup.run()
+    assert d1["promoted"] == 1
+    assert d1["merged_in_batch"] == 1
+    assert repo.get_deal("dc_chicken#1001") is None
+    assert repo.get_post("dc_chicken#1001")["deal_id"] == "dc_chicken#1002"
+    # Stage 1 2회만 호출 (Dedup LLM 호출 0회)
+    assert len(fake_ai.calls) == 2
+
+    p3 = RawPost(
+        source="naver_cafe",
+        source_post_id="2001",
+        title="배민 5천원 키링",
+        post_url="https://cafe.naver.com/2001",
+        posted_at=now_iso,
+    )
+    refiner.process_batch([p3])
+    d2 = dedup.run()
+    assert d2["promoted"] == 0
+    assert d2["merged_into_active"] == 1
+    assert len(fake_ai.calls) == 3  # Stage 1 1회만 추가, Dedup LLM 호출 0회
+    assert repo.get_deal("dc_chicken#1002")["mention_count"] == 3
+    assert repo.get_post("naver_cafe#2001")["deal_id"] == "dc_chicken#1002"
+
+
+def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository):
     now_iso = now_kst_iso()
     fake_ai = FakeGenAIClient(
         responses=[
@@ -201,7 +601,7 @@ def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, discord:
             RefinedPostResult(is_deal=False),
         ]
     )
-    service = DealRefinerService(repo=repo, discord=discord, genai_client=fake_ai)
+    service = DealRefinerService(repo=repo, genai_client=fake_ai)
     roundup = RawPost(
         source="naver_cafe",
         source_post_id="225075",
@@ -221,9 +621,10 @@ def test_1_to_1_roundup_and_not_deal_filtering(repo: HotdealRepository, discord:
     )
     res = service.process_batch([roundup, viral_post])
     assert res["created"] == 1
+    assert res["pending"] == 1
     assert res["not_deal"] == 1
     assert res["deal_ids"] == ["naver_cafe#225075"]
-    assert len(repo.get_active_deals()) == 1
+    assert repo.get_deal("naver_cafe#225075")["status"] == "PENDING"
     assert repo.get_post("naver_cafe#225075")["deal_id"] == "naver_cafe#225075"
     assert repo.get_post("dc_chicken#999")["is_deal"] is False
 
@@ -345,12 +746,10 @@ def test_track3_chat_commands_and_id_selection_rendering(
     )
     fake_ai = FakeGenAIClient(
         responses=[
-            # 1) 현재 할인 질문 -> 1회 호출, 환각 ID(ghost#999)는 자동 무시, 링크는 코드가 조립
             ChatDealSelection(
                 intro="현재 진행 중인 배스킨라빈스 할인입니다.",
                 deal_ids=["naver_cafe#br1", "ghost#999"],
             ),
-            # 2) 과거 최저가 질문 -> past_search_keyword 반환 후 2차 요약
             ChatDealSelection(past_search_keyword="뿌링클"),
             ChatDealSelection(
                 intro="최근 뿌링클 최저가는 요기요 13,500원이었습니다.",
@@ -448,3 +847,48 @@ def test_gemini_client_forces_v1beta_api_version(test_settings: Settings):
     assert http_opts.api_version == "v1beta"
     assert http_opts.retry_options.attempts == 4
     assert http_opts.retry_options.http_status_codes == [429, 503]
+
+    cfg3 = _build_thinking_config("gemini-3.5-flash-lite", "low")
+    assert cfg3.thinking_level is not None and cfg3.thinking_level.value == "LOW"
+    cfg25 = _build_thinking_config("gemini-2.5-flash-lite", "low")
+    assert cfg25.thinking_budget == 0
+
+
+def test_gemini_client_embed_texts_model_branches(test_settings: Settings):
+    fake_ai = FakeGenAIClient()
+    gem = GeminiClient(settings=test_settings, client=fake_ai)
+
+    # 1) gemini-embedding-2: 접두어 방식, task_type 미전달
+    vecs2 = gem.embed_texts(["배민 5천원 쿠폰"], model="gemini-embedding-2", output_dimensionality=768)
+    assert len(vecs2) == 1
+    call2 = fake_ai.embed_calls[0]
+    assert call2["model"] == "gemini-embedding-2"
+    assert call2["contents"] == ["task: sentence similarity | query: 배민 5천원 쿠폰"]
+    assert call2["config"].task_type is None
+    assert call2["config"].output_dimensionality == 768
+
+    # 2) gemini-embedding-001: task_type=SEMANTIC_SIMILARITY, 접두어 없음
+    vecs1 = gem.embed_texts(["배민 5천원 쿠폰"], model="gemini-embedding-001", output_dimensionality=512)
+    assert len(vecs1) == 1
+    call1 = fake_ai.embed_calls[1]
+    assert call1["model"] == "gemini-embedding-001"
+    assert call1["contents"] == ["배민 5천원 쿠폰"]
+    assert call1["config"].task_type == "SEMANTIC_SIMILARITY"
+    assert call1["config"].output_dimensionality == 512
+
+
+def test_format_deal_for_dedup_includes_title_and_normalized_url():
+    line = format_deal_for_dedup(
+        "[0]",
+        {
+            "brand_product": "배민 키링 5천원 쿠폰",
+            "title": "키링 받아가라 배민 5000원이다",
+            "platform": "배달의민족",
+            "effective_price_krw": 0,
+            "action_url": "https://www.agentic.shopport.ai/keyring/gift/FHnaMmJmSe/?utm_source=dc#top",
+            "summary_ko": "배민 5천원권 증정",
+        },
+    )
+    assert "원문제목: 키링 받아가라 배민 5000원이다" in line
+    assert "링크: https://agentic.shopport.ai/keyring/gift/FHnaMmJmSe" in line
+    assert "utm_source" not in line

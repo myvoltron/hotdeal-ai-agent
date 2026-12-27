@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-DealStatus = Literal["ACTIVE", "EXPIRED"]
+ExtractedDealStatus = Literal["ACTIVE", "EXPIRED"]
+DealStatus = Literal["PENDING", "ACTIVE", "EXPIRED"]
 DealType = Literal["확정할인", "선착순", "타겟/계정별", "추첨/랜덤"]
 
 
@@ -127,7 +128,7 @@ class RefinedPostResult(BaseModel):
             "잡담·질문·단순 구매후기·당첨자랑·바이럴/광고·비먹거리(화장품/의류/통신/금융/퀴즈)면 false"
         )
     )
-    status: DealStatus = Field(
+    status: ExtractedDealStatus = Field(
         default="ACTIVE",
         description=(
             "현재 시점 기준 이용 가능하면 ACTIVE, 본문/댓글에 종료·품절·마감·놓침 언급이 있거나 "

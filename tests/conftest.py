@@ -42,16 +42,41 @@ class FakeDiscord:
 
 
 class FakeGenAIClient:
-    def __init__(self, responses: list[Any] | None = None, text_reply: str = "") -> None:
+    def __init__(
+        self,
+        responses: list[Any] | None = None,
+        text_reply: str = "",
+        *,
+        embed_fn: Any | None = None,
+        embed_responses: list[list[list[float]]] | None = None,
+    ) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.embed_calls: list[dict[str, Any]] = []
         self._responses = list(responses or [])
         self._text_reply = text_reply
-        self.models = SimpleNamespace(generate_content=self._generate_content)
+        self._embed_fn = embed_fn
+        self._embed_responses = list(embed_responses or [])
+        self.models = SimpleNamespace(
+            generate_content=self._generate_content,
+            embed_content=self._embed_content,
+        )
 
     def _generate_content(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
         parsed = self._responses.pop(0) if self._responses else None
         return SimpleNamespace(parsed=parsed, text=self._text_reply)
+
+    def _embed_content(self, **kwargs: Any) -> Any:
+        self.embed_calls.append(kwargs)
+        raw_contents = kwargs.get("contents")
+        texts = raw_contents if isinstance(raw_contents, list) else [str(raw_contents)]
+        if self._embed_fn is not None:
+            vectors = [list(self._embed_fn(str(t))) for t in texts]
+        elif self._embed_responses:
+            vectors = self._embed_responses.pop(0)
+        else:
+            vectors = [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=v) for v in vectors])
 
 
 @pytest.fixture
@@ -60,7 +85,6 @@ def test_settings() -> Settings:
         update={
             "aws_region": "ap-northeast-2",
             "ingest_api_key": "test-key",
-            "nvidia_api_key": "",
             "discord_webhook_url": "https://discord.com/api/webhooks/test/token",
             "allowed_discord_guild_ids": "guild-1",
         }
