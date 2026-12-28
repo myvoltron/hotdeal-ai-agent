@@ -40,10 +40,10 @@ uv run pytest -q
 ```mermaid
 flowchart TD
     C["커뮤니티 수집기"] --> S["S3에 원문 저장 · SQS에 위치 전달"]
-    S --> W["Worker Lambda · 필터링 및 PENDING 추출"]
-    W --> D[("DynamoDB · deals (PENDING / ACTIVE / EXPIRED)")]
-    D --> M["Dedup Lambda · URL·임베딩 기반 중복 통합 및 ACTIVE 승격"]
-    M --> D
+    S --> W["Worker Lambda · 필터링 및 추출"]
+    W --> P[("DynamoDB · PENDING")]
+    P --> M["Dedup Lambda · URL·임베딩 기반 중복 통합"]
+    M --> D[("DynamoDB · ACTIVE")]
     D --> B["Briefing Lambda · 정기(09/12/17시) 및 임계치(5건+) 브리핑"]
     D --> Q["질문에 맞는 할인 검색"]
     B --> H["디스코드 채널 Webhook"]
@@ -68,7 +68,7 @@ flowchart TD
 | `DiscordWebhookFunction` | 요청 서명과 허용 서버를 확인한 뒤 `/help`에 응답하고, `/ask`와 `/brief`는 비동기로 위임합니다. |
 | `DiscordWorkerFunction` | 위임받은 명령을 처리하고 결과로 디스코드 응답을 갱신합니다. |
 
-[수집기](collector/) · [Lambda 진입점](backend/handlers/) · [정제·브리핑·질의응답](backend/services/) · [DB](backend/db/) · [공유 설정과 스키마](shared/) · [SAM 템플릿](template.yaml)
+[수집기](collector/) · [Lambda 진입점](backend/handlers/) · [정제·중복통합·브리핑·질의응답](backend/services/) · [DB](backend/db/) · [공유 설정과 스키마](shared/) · [SAM 템플릿](template.yaml)
 
 </details>
 
@@ -111,7 +111,7 @@ sam deploy --guided --region ap-northeast-2
 | Variable | `COLLECTOR_SCHEDULE` | 기본값은 `cron(0,30 6-23 * * ? *)`입니다. |
 | Variable | `DEDUP_SCHEDULE` | 기본값은 `cron(5,35 6-23 * * ? *)`입니다. |
 
-`main` 대상 PR에서 린트와 테스트를 실행합니다. `main`에 배포 대상 파일의 변경이 들어오거나 워크플로를 수동 실행하면 테스트 통과 후 배포합니다. README와 스크린샷만 바뀌면 배포를 건너뜁니다. [배포 워크플로](.github/workflows/deploy.yml)
+`main` 대상 PR에서 린트와 테스트를 실행합니다. 문서·설정 파일(`*.md`, `docs/`, `.env.example` 등)만 바뀌면 워크플로를 생략하고, `main`에 배포 대상 파일이 변경되거나 워크플로를 수동 실행할 때만 테스트 통과 후 배포합니다. [배포 워크플로](.github/workflows/deploy.yml)
 
 </details>
 
