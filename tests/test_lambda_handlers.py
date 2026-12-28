@@ -656,14 +656,14 @@ def test_collector_lambda_enqueues_batches_refreshes_metrics_and_advances_checkp
     assert r_dry["checkpoints_advanced"] == []
     assert len(sqs.messages) == 0
 
-    # 2) 실제 실행 -> 22건을 단일 S3+SQS 배치(최대 60건 상한)로 적재, 기존 글 지표 갱신, 체크포인트 전진
+    # 2) 실제 실행 -> 22건을 20건 단위 S3+SQS 배치 2개(20, 2)로 적재, 기존 글 지표 갱신, 체크포인트 전진
     r_run = collector_handler({"source_filter": "dc"}, **common)
     assert r_run["sources"] == ["dc_chicken"]
     assert r_run["collected"] == 22
-    assert r_run["enqueued_batches"] == 1
+    assert r_run["enqueued_batches"] == 2
     assert r_run["metrics_refreshed"] == 1
     assert r_run["checkpoints_advanced"] == ["dc_chicken"]
-    assert [json.loads(m["MessageBody"])["count"] for m in sqs.messages] == [22]
+    assert [json.loads(m["MessageBody"])["count"] for m in sqs.messages] == [20, 2]
     assert repo.get_post("dc_chicken#100")["like_count"] == 12
     dc_src = next(s for s in repo.list_crawl_sources() if s["source_id"] == "dc_chicken")
     assert dc_src.get("synced_through_at") is not None

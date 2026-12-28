@@ -125,7 +125,7 @@ class RefinedPostResult(BaseModel):
     is_deal: bool = Field(
         description=(
             "실제 이용 가능한 외식·배달앱·카페/디저트·편의점 할인(해당 브랜드 기프티콘·모바일 금액권 포함)이면 true. "
-            "온라인 택배 장보기·신선식품·식자재·냉동/가공식품·과자/음료/생수/라면 박스·건강식품·"
+            "온라인 택배 장보기·대형마트 장보기/픽업·신선식품·식자재·냉동/가공식품·과자/음료/생수/라면 박스·건강식품·"
             "고향사랑기부 답례품·굿즈·잡담·질문·구매후기·당첨자랑·바이럴/광고·비먹거리면 false"
         )
     )
@@ -146,7 +146,7 @@ class RefinedPostResult(BaseModel):
     )
     platform: str | None = Field(
         default=None,
-        description="구매/발급 플랫폼 (예: '배달의민족', '카카오페이', '토스페이', '지마켓'). 없으면 null",
+        description="구매/발급 플랫폼 (예: '배달의민족', '쿠팡이츠', '카카오페이', '토스페이'). 없으면 null",
     )
     effective_price_krw: int | None = Field(
         default=None,

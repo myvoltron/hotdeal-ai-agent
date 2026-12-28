@@ -218,31 +218,51 @@ class HotdealRepository:
         )
 
     def merge_duplicate_deal(self, deal_id: str, incoming: DealRecord | Mapping[str, Any]) -> dict[str, Any] | None:
-        """N:1 중복 후보를 기존 대표 딜에 단건 GET+PUT으로 병합합니다 (기존 embedding 유지)."""
+        """N:1 중복 후보를 기존 대표 딜에 부분 update_item으로 병합합니다 (briefed/embedding 보존)."""
         existing = self.get_deal(deal_id)
         if not existing:
             return None
 
         incoming_data = incoming.model_dump() if isinstance(incoming, DealRecord) else dict(incoming)
         updates = merge_deal_fields(existing, incoming_data, updated_at=now_kst_iso())
-        existing.update(updates)
-        cleaned = {k: v for k, v in existing.items() if v is not None}
-        self.deals_table.put_item(Item=cleaned)
-        return cleaned
+        set_updates = {k: v for k, v in updates.items() if v is not None}
+        if not set_updates:
+            return existing
+
+        expr_names = {f"#f{idx}": key for idx, key in enumerate(set_updates)}
+        expr_values = {f":v{idx}": val for idx, val in enumerate(set_updates.values())}
+        set_clause = ", ".join(f"#f{idx} = :v{idx}" for idx in range(len(set_updates)))
+        try:
+            resp = self.deals_table.update_item(
+                Key={"deal_id": deal_id},
+                UpdateExpression=f"SET {set_clause}",
+                ConditionExpression="attribute_exists(deal_id)",
+                ExpressionAttributeNames=expr_names,
+                ExpressionAttributeValues=expr_values,
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return None
+            raise
+        return _normalize_decimals(resp.get("Attributes"))
 
     def promote_pending_deal(
         self,
         deal: Mapping[str, Any],
         *,
         embedding: bytes | None = None,
+        embedding_model: str | None = None,
         updated_at: str | None = None,
     ) -> dict[str, Any]:
-        """PENDING 딜을 ACTIVE 상태로 승격하고 임베딩 바이너리를 함께 저장합니다."""
+        """PENDING 딜을 ACTIVE 상태로 승격하고 임베딩 바이너리·모델명을 함께 저장합니다."""
         item = dict(deal)
         item["status"] = "ACTIVE"
         item["updated_at"] = updated_at or now_kst_iso()
         if embedding:
             item["embedding"] = embedding
+        if embedding_model:
+            item["embedding_model"] = embedding_model
         cleaned = {k: v for k, v in item.items() if v is not None}
         self.deals_table.put_item(Item=cleaned)
         return cleaned
@@ -256,9 +276,22 @@ class HotdealRepository:
             ExpressionAttributeValues={":expired": "EXPIRED", ":ts": updated_at or now_kst_iso()},
         )
 
-    def update_deal_embedding(self, deal_id: str, embedding: bytes) -> None:
-        """기존 ACTIVE 딜에 임베딩 바이너리를 단건 갱신합니다 (레거시 딜 지연 백필용)."""
+    def update_deal_embedding(
+        self,
+        deal_id: str,
+        embedding: bytes,
+        *,
+        embedding_model: str | None = None,
+    ) -> None:
+        """기존 ACTIVE 딜에 임베딩 바이너리(및 모델명)를 단건 갱신합니다."""
         if not embedding:
+            return
+        if embedding_model:
+            self.deals_table.update_item(
+                Key={"deal_id": deal_id},
+                UpdateExpression="SET embedding = :emb, embedding_model = :model",
+                ExpressionAttributeValues={":emb": embedding, ":model": embedding_model},
+            )
             return
         self.deals_table.update_item(
             Key={"deal_id": deal_id},

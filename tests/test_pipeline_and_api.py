@@ -10,14 +10,14 @@ from boto3.dynamodb.types import Binary
 
 from backend.db import HotdealRepository
 from backend.db.client import get_dynamodb_resource
-from backend.domain import cosine_similarity, pack_embedding, unpack_embedding
+from backend.domain import cosine_similarity, merge_deal_fields, pack_embedding, unpack_embedding
 from backend.services.briefing import run_briefing, run_threshold_briefing
 from backend.services.chat_agent import HotdealChatService
 from backend.services.dedup import DealDedupService
 from backend.services.formatting import format_deal_for_dedup
 from backend.services.gemini_client import GeminiClient, _build_thinking_config
 from backend.services.refiner import DealRefinerService
-from shared.config import KST, Settings, now_kst, now_kst_iso
+from shared.config import DEFAULT_GEMINI_EMBEDDING_MODEL, KST, Settings, now_kst, now_kst_iso
 from shared.schemas import (
     ChatDealSelection,
     DbDedupMatch,
@@ -271,6 +271,7 @@ def test_dedup_respects_per_item_topk_and_6h_recent_window_and_skips_unrelated(r
                 updated_at=old_ts,
             ).model_dump(),
             embedding=pack_embedding(vec),
+            embedding_model=DEFAULT_GEMINI_EMBEDDING_MODEL,
             updated_at=old_ts,
         )
 
@@ -289,6 +290,7 @@ def test_dedup_respects_per_item_topk_and_6h_recent_window_and_skips_unrelated(r
                 updated_at=ts,
             ).model_dump(),
             embedding=pack_embedding(_unit_vec(0)),
+            embedding_model=DEFAULT_GEMINI_EMBEDDING_MODEL,
             updated_at=ts,
         )
 
@@ -306,6 +308,7 @@ def test_dedup_respects_per_item_topk_and_6h_recent_window_and_skips_unrelated(r
             updated_at=recent_ts,
         ).model_dump(),
         embedding=pack_embedding(_unit_vec(3)),
+        embedding_model=DEFAULT_GEMINI_EMBEDDING_MODEL,
         updated_at=recent_ts,
     )
 
@@ -892,3 +895,177 @@ def test_format_deal_for_dedup_includes_title_and_normalized_url():
     assert "원문제목: 키링 받아가라 배민 5000원이다" in line
     assert "링크: https://agentic.shopport.ai/keyring/gift/FHnaMmJmSe" in line
     assert "utm_source" not in line
+
+
+def test_merge_deal_fields_preserves_long_expiry_and_shortens_on_expired():
+    existing_active = {
+        "status": "ACTIVE",
+        "expires_at": "2099-12-31T23:59:59+09:00",
+        "source_post_ids": ["naver_cafe#1"],
+        "mention_count": 1,
+    }
+    incoming_short_active = {
+        "status": "ACTIVE",
+        "expires_at": "2026-12-29T12:00:00+09:00",
+        "source_post_ids": ["dc_chicken#2"],
+    }
+    merged_active = merge_deal_fields(existing_active, incoming_short_active)
+    assert merged_active["status"] == "ACTIVE"
+    assert merged_active["expires_at"] == "2099-12-31T23:59:59+09:00"
+
+    incoming_expired = {
+        "status": "EXPIRED",
+        "expires_at": "2026-12-29T10:00:00+09:00",
+        "source_post_ids": ["dc_chicken#3"],
+    }
+    merged_expired = merge_deal_fields(existing_active, incoming_expired)
+    assert merged_expired["status"] == "EXPIRED"
+    assert merged_expired["expires_at"] == "2026-12-29T10:00:00+09:00"
+
+
+def test_merge_duplicate_deal_preserves_briefed_and_embedding_metadata(repo: HotdealRepository):
+    now_iso = now_kst_iso()
+    packed = pack_embedding([0.2, 0.4, 0.6, 0.8])
+    repo.promote_pending_deal(
+        DealRecord(
+            deal_id="naver_cafe#b_keep",
+            status="PENDING",
+            brand_product="스타벅스 1+1",
+            title="신한 스벅 1+1",
+            source_post_ids=["naver_cafe#b_keep"],
+            briefed=True,
+            posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/keep",
+            created_at=now_iso,
+            updated_at=now_iso,
+        ).model_dump(),
+        embedding=packed,
+        embedding_model=DEFAULT_GEMINI_EMBEDDING_MODEL,
+        updated_at=now_iso,
+    )
+
+    incoming = DealRecord(
+        deal_id="dc_chicken#b_dup",
+        status="PENDING",
+        brand_product="스벅 아아 1+1",
+        title="스벅 1+1",
+        source_post_ids=["dc_chicken#b_dup"],
+        briefed=False,
+        posted_at=now_iso,
+        expires_at="2026-12-29T12:00:00+09:00",
+        post_url="https://example.com/dup",
+        created_at=now_iso,
+        updated_at=now_iso,
+    )
+    updated = repo.merge_duplicate_deal("naver_cafe#b_keep", incoming)
+    assert updated is not None
+    assert updated["briefed"] is True
+    assert updated["mention_count"] == 2
+    assert updated["expires_at"] == "2099-12-31T23:59:59+09:00"
+    assert updated["embedding_model"] == DEFAULT_GEMINI_EMBEDDING_MODEL
+    assert isinstance(updated["embedding"], Binary)
+
+    persisted = repo.get_deal("naver_cafe#b_keep")
+    assert persisted["briefed"] is True
+    assert persisted["embedding_model"] == DEFAULT_GEMINI_EMBEDDING_MODEL
+    assert isinstance(persisted["embedding"], Binary)
+
+
+def test_dedup_reembeds_when_embedding_model_changes(repo: HotdealRepository):
+    now = now_kst()
+    now_iso = now.isoformat(timespec="seconds")
+
+    # 구버전 embedding_model로 저장된 ACTIVE 딜
+    repo.promote_pending_deal(
+        DealRecord(
+            deal_id="naver_cafe#old_model",
+            status="PENDING",
+            brand_product="배민 3천원 쿠폰",
+            title="배민 3천원",
+            source_post_ids=["naver_cafe#old_model"],
+            posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/old_model",
+            created_at=now_iso,
+            updated_at=now_iso,
+        ).model_dump(),
+        embedding=pack_embedding([1.0, 0.0, 0.0, 0.0]),
+        embedding_model="gemini-embedding-001",
+        updated_at=now_iso,
+    )
+    repo.save_deal(
+        DealRecord(
+            deal_id="dc_chicken#new_pend",
+            status="PENDING",
+            brand_product="배민 3천원 할인",
+            title="배민 3000원",
+            source_post_ids=["dc_chicken#new_pend"],
+            posted_at=now_iso,
+            expires_at="2099-12-31T23:59:59+09:00",
+            post_url="https://example.com/new_pend",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+    )
+
+    fake_ai = FakeGenAIClient(
+        responses=[DbDedupResult(matches=[])],
+        embed_fn=lambda _: [0.0, 1.0, 0.0, 0.0],
+    )
+    dedup = DealDedupService(repo=repo, genai_client=fake_ai)
+    dedup.run(now=now)
+
+    old_deal = repo.get_deal("naver_cafe#old_model")
+    assert old_deal["embedding_model"] == DEFAULT_GEMINI_EMBEDDING_MODEL
+    assert cosine_similarity(unpack_embedding(old_deal["embedding"]), [0.0, 1.0, 0.0, 0.0]) == pytest.approx(
+        1.0, rel=1e-3
+    )
+    new_deal = repo.get_deal("dc_chicken#new_pend")
+    assert new_deal["embedding_model"] == DEFAULT_GEMINI_EMBEDDING_MODEL
+
+
+def test_refiner_upserts_post_before_saving_pending_deal(
+    repo: HotdealRepository,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    call_order: list[str] = []
+    orig_upsert = repo.upsert_post
+    orig_save = repo.save_deal
+
+    def _spy_upsert(post_rec):
+        call_order.append("upsert_post")
+        return orig_upsert(post_rec)
+
+    def _spy_save(deal_rec):
+        call_order.append("save_deal")
+        return orig_save(deal_rec)
+
+    monkeypatch.setattr(repo, "upsert_post", _spy_upsert)
+    monkeypatch.setattr(repo, "save_deal", _spy_save)
+
+    fake_ai = FakeGenAIClient(
+        responses=[
+            RefinedPostResult(
+                is_deal=True,
+                status="ACTIVE",
+                brand_product="KFC 징거버거 1,000원",
+                expires_at="2099-12-31T23:59:59+09:00",
+                summary_ko="KFC 징거버거 1천원 할인",
+            )
+        ]
+    )
+    refiner = DealRefinerService(repo=repo, genai_client=fake_ai)
+    refiner.process_batch(
+        [
+            RawPost(
+                source="dc_chicken",
+                source_post_id="ord1",
+                title="KFC 징거버거 천원",
+                content="할인 정보",
+                post_url="https://example.com/ord1",
+                posted_at=now_kst_iso(),
+            )
+        ]
+    )
+    assert call_order == ["upsert_post", "save_deal"]

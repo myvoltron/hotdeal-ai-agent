@@ -144,6 +144,7 @@ class DealDedupService:
         self,
         active_pool: list[dict[str, Any]],
     ) -> tuple[dict[str, tuple[float, ...]], dict[str, str]]:
+        target_model = self.settings.gemini_embedding_model
         active_vecs: dict[str, tuple[float, ...]] = {}
         active_url_index: dict[str, str] = {}
         missing_deals: list[dict[str, Any]] = []
@@ -155,7 +156,8 @@ class DealDedupService:
             if norm := normalize_action_url(deal.get("action_url")):
                 active_url_index.setdefault(norm, did)
             vec = unpack_embedding(deal.get("embedding"))
-            if vec:
+            stored_model = str(deal.get("embedding_model") or "")
+            if vec and stored_model == target_model:
                 active_vecs[did] = vec
             else:
                 missing_deals.append(deal)
@@ -167,11 +169,12 @@ class DealDedupService:
                 if vec := generated.get(did):
                     packed = pack_embedding(vec)
                     if packed:
-                        self.repo.update_deal_embedding(did, packed)
+                        self.repo.update_deal_embedding(did, packed, embedding_model=target_model)
                         deal["embedding"] = packed
+                        deal["embedding_model"] = target_model
                         active_vecs[did] = unpack_embedding(packed)
             if generated:
-                logger.info("Backfilled embeddings for %d legacy ACTIVE deal(s)", len(generated))
+                logger.info("Backfilled embeddings (%s) for %d ACTIVE deal(s)", target_model, len(generated))
 
         return active_vecs, active_url_index
 
@@ -341,7 +344,12 @@ class DealDedupService:
     ) -> None:
         cand_id = str(cand["deal_id"])
         packed = pack_embedding(vec) if vec else None
-        promoted = self.repo.promote_pending_deal(cand, embedding=packed, updated_at=now_iso)
+        promoted = self.repo.promote_pending_deal(
+            cand,
+            embedding=packed,
+            embedding_model=self.settings.gemini_embedding_model if packed else None,
+            updated_at=now_iso,
+        )
 
         dups = [aid for aid in absorbed_ids.get(cand_id, []) if aid and aid != cand_id]
         if dups:

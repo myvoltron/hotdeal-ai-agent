@@ -37,13 +37,14 @@ EXTRACT_SYSTEM_PROMPT = """너는 한국 외식·배달·카페·편의점 할�
    - 온라인 마켓 택배 장보기·신선식품·식자재·냉동/간편식·가공식품·음료/생수/과자/라면 박스·건강식품
      (예: 쿠팡·네이버쇼핑·지마켓·오늘의집·톡딜의 사과, 양파, 고기, 미트볼, 곱창, 햇반, 콤부차, 그릭요거트,
      생수, 과자 등).
+   - 대형마트(이마트·이마트몰·홈플러스·롯데마트·코스트코·트레이더스)의 장보기·픽업·할인.
    - 고향사랑기부 답례품, 캐릭터/애니메이션 굿즈, 비먹거리(화장품/의류/전자제품/생필품/영화/여행/통신/금융/
      룰렛/퀴즈/앱테크), 바이럴·광고·홍보성 글, 단순 음식 레시피/치밥 꿀팁.
    - 쿠폰함·결제 완료·주문 화면 스크린샷이 첨부되어 있더라도, 작성 의도가 단순 성공/실패 인증·자랑·
      한탄·불만·질문·잡담("우승!!", "3일연속 성공", "ㅅㅅㅅ", "야이 시발 알려준다매", "이거 쓸 새끼잇냐??",
      "베라는 쓰기 애매하노", "~먹는다", "~묵는다", "~개꿀", "~시켜먹음", "~완", "~되나요?",
-     "~어디서 받나요?", "~먹으면되냐?", "~버그임?", "~매출 어느정도?")이고 다른 사람이 따라 참여할 수 있는
-     구체적 신규 할인 안내가 아니면 댓글에 답이 있더라도 is_deal=false로 처리해.
+     "~어디서 받나요?", "~먹으면되냐?", "~먹을만한가", "~괜찮은가", "~버그임?", "~매출 어느정도?")이고
+     다른 사람이 따라 참여할 수 있는 구체적 신규 할인 안내가 아니면 댓글에 답이 있더라도 is_deal=false로 처리해.
 3. 게시글 1건당 대표 딜 1건으로 추출해. 여러 브랜드 딜이 정리된 모음글은 개별 항목으로 쪼개지 말고
    1건의 대표 딜로 요약하되, 주요 브랜드명과 핵심 혜택을 brand_product와 summary_ko에 빠짐없이 포함해.
 4. 환각(Hallucination) 금지: 본문·이미지에 없는 가격(effective_price_krw), 플랫폼, 링크는
@@ -172,6 +173,9 @@ class DealRefinerService:
             action_url=action_url,
             now_iso=now_iso,
         )
+        self.repo.upsert_post(
+            PostRecord.from_raw_post(post, now_iso=now_iso, is_deal=True, deal_id=deal_rec.deal_id)
+        )
         saved = self.repo.save_deal(deal_rec)
         if saved:
             stats["created"] += 1
@@ -186,10 +190,6 @@ class DealRefinerService:
                 stored_status,
                 deal_rec.effective_price_krw,
             )
-
-        self.repo.upsert_post(
-            PostRecord.from_raw_post(post, now_iso=now_iso, is_deal=True, deal_id=deal_rec.deal_id)
-        )
 
     def process_batch(self, posts: list[RawPost]) -> dict[str, Any]:
         """배치 내 신규 글을 순수 추출해 유효 딜은 PENDING, 만료 딜은 EXPIRED로 저장합니다."""

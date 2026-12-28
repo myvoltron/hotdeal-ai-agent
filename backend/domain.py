@@ -212,7 +212,11 @@ def merge_deal_fields(
     exp_existing = existing.get("expires_at")
     exp_incoming = incoming.get("expires_at")
     if exp_existing and exp_incoming:
-        expires_at = min(str(exp_existing), str(exp_incoming))
+        expires_at = (
+            min(str(exp_existing), str(exp_incoming))
+            if status == "EXPIRED"
+            else max(str(exp_existing), str(exp_incoming))
+        )
     else:
         expires_at = exp_existing or exp_incoming
 
