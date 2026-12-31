@@ -188,7 +188,7 @@ def merge_deal_fields(
     *,
     updated_at: str | None = None,
 ) -> dict[str, Any]:
-    """N:1 중복 딜 병합 시 갱신되는 공통 필드 딕셔너리를 계산합니다 (Stage 2 · Stage 3 단일 구현)."""
+    """N:1 중복 딜 병합 시 갱신되는 공통 필드 딕셔너리를 계산합니다 (배치 내·DB 중복 통합 공용)."""
     existing_sources = [s for s in (existing.get("source_post_ids") or []) if s]
     incoming_sources = [s for s in (incoming.get("source_post_ids") or []) if s]
     source_ids = merge_unique(existing_sources, incoming_sources, limit=50)

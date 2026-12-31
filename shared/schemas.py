@@ -120,7 +120,7 @@ class SourceSyncCheckpointRequest(BaseModel):
 
 
 class RefinedPostResult(BaseModel):
-    """Gemini Flash 멀티모달 Structured Output 스키마 (Stage 1 1:1 순수 추출)."""
+    """Gemini Flash 멀티모달 Structured Output 스키마 (게시글 1:1 딜 추출)."""
 
     is_deal: bool = Field(
         description=(
@@ -174,14 +174,14 @@ class RefinedPostResult(BaseModel):
 
 
 class InBatchMergeGroup(BaseModel):
-    """Stage 2 배치 내부 중복 병합 그룹."""
+    """배치 내부 중복 병합 그룹."""
 
     keep_index: int = Field(description="대표로 남길 항목의 인덱스 번호")
     merge_indices: list[int] = Field(description="대표 항목에 병합할 중복 항목 인덱스 목록")
 
 
 class InBatchDedupResult(BaseModel):
-    """Stage 2 배치 내부 중복 통합 결과."""
+    """배치 내부 중복 통합 결과."""
 
     groups: list[InBatchMergeGroup] = Field(
         default_factory=list,
@@ -190,14 +190,14 @@ class InBatchDedupResult(BaseModel):
 
 
 class DbDedupMatch(BaseModel):
-    """Stage 3 배치 후보와 기존 DB ACTIVE 딜 간 매칭 항목."""
+    """신규 후보와 기존 DB ACTIVE 딜 간 매칭 항목."""
 
     candidate_index: int = Field(description="신규 배치 후보 항목의 인덱스 번호")
     existing_deal_id: str = Field(description="매칭된 기존 DB ACTIVE 딜의 deal_id")
 
 
 class DbDedupResult(BaseModel):
-    """Stage 3 DB 최종 대조 결과."""
+    """DB ACTIVE 딜 대조 결과."""
 
     matches: list[DbDedupMatch] = Field(
         default_factory=list,

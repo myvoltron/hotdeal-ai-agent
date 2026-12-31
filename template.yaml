@@ -27,6 +27,10 @@ Parameters:
     Type: String
     Default: "gemini-3.5-flash-lite"
     Description: Gemini model ID for WorkerFunction, DedupFunction, and DiscordWorkerFunction
+  GeminiDecisionModel:
+    Type: String
+    Default: "gemini-decision-2"
+    Description: Gemini Decisions API model ID for WorkerFunction multimodal pre-extraction gate
   GeminiEmbeddingModel:
     Type: String
     Default: "gemini-embedding-2"
@@ -277,6 +281,7 @@ Resources:
       Environment:
         Variables:
           GEMINI_MODEL: !Ref GeminiModel
+          GEMINI_DECISION_MODEL: !Ref GeminiDecisionModel
       Policies:
         - !Ref SsmSecretsReadPolicy
         - DynamoDBCrudPolicy:
@@ -307,6 +312,7 @@ Resources:
       Environment:
         Variables:
           GEMINI_MODEL: !Ref GeminiModel
+          GEMINI_DECISION_MODEL: !Ref GeminiDecisionModel
           GEMINI_EMBEDDING_MODEL: !Ref GeminiEmbeddingModel
       Policies:
         - !Ref SsmSecretsReadPolicy
@@ -384,6 +390,7 @@ Resources:
       Environment:
         Variables:
           GEMINI_MODEL: !Ref GeminiModel
+          GEMINI_DECISION_MODEL: !Ref GeminiDecisionModel
       Policies:
         - !Ref SsmSecretsReadPolicy
         - DynamoDBCrudPolicy:

@@ -155,7 +155,7 @@ def format_briefing_messages(
 
 
 def format_deal_for_dedup(label: str, deal: Mapping[str, Any], *, include_meta: bool = False) -> str:
-    """Stage 2/3 중복 대조 프롬프트용 단일 딜 요약 라인."""
+    """중복 통합·DB 대조 프롬프트용 단일 딜 요약 라인."""
     price = format_price(deal.get("effective_price_krw")) or "가격미상"
     name = str(deal.get("brand_product") or deal.get("title") or "").strip()
     platform = deal.get("platform") or "미상"
