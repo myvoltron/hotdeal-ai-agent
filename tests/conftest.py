@@ -47,18 +47,41 @@ class FakeGenAIClient:
         responses: list[Any] | None = None,
         text_reply: str = "",
         *,
+        decision_responses: list[dict[str, float] | Exception] | None = None,
         embed_fn: Any | None = None,
         embed_responses: list[list[list[float]]] | None = None,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.decision_calls: list[dict[str, Any]] = []
         self.embed_calls: list[dict[str, Any]] = []
         self._responses = list(responses or [])
+        self._decision_responses = list(decision_responses or [])
         self._text_reply = text_reply
         self._embed_fn = embed_fn
         self._embed_responses = list(embed_responses or [])
         self.models = SimpleNamespace(
             generate_content=self._generate_content,
             embed_content=self._embed_content,
+        )
+        self.decisions = SimpleNamespace(
+            create=self._create_decision,
+        )
+
+    def _create_decision(self, **kwargs: Any) -> Any:
+        self.decision_calls.append(kwargs)
+        if self._decision_responses:
+            entry = self._decision_responses.pop(0)
+            if isinstance(entry, Exception):
+                raise entry
+            probs = entry
+        else:
+            probs = {
+                "is_actionable_deal": 0.95,
+                "is_target_category": 0.95,
+                "is_personal_chatter_or_review": 0.05,
+            }
+        return SimpleNamespace(
+            answers={k: SimpleNamespace(noul=v, confidence=0.95) for k, v in probs.items()}
         )
 
     def _generate_content(self, **kwargs: Any) -> Any:

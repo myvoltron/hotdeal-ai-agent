@@ -13,6 +13,7 @@ from backend.db.client import get_dynamodb_resource
 from backend.domain import cosine_similarity, merge_deal_fields, pack_embedding, unpack_embedding
 from backend.services.briefing import run_briefing, run_threshold_briefing
 from backend.services.chat_agent import HotdealChatService
+from backend.services.decision_gate import DecisionGateService
 from backend.services.dedup import DealDedupService
 from backend.services.formatting import format_deal_for_dedup
 from backend.services.gemini_client import GeminiClient, _build_thinking_config
@@ -42,7 +43,7 @@ def test_3layer_extract_pending_dedup_and_active_merge(repo: HotdealRepository, 
     now_iso = now_kst_iso()
     fake_ai = FakeGenAIClient(
         responses=[
-            # Batch 1 Stage 1: post1 추출 (배라 9900원)
+            # Batch 1 추출: post1 (배라 9900원)
             RefinedPostResult(
                 is_deal=True,
                 status="ACTIVE",
@@ -54,7 +55,7 @@ def test_3layer_extract_pending_dedup_and_active_merge(repo: HotdealRepository, 
                 expires_at="2099-12-31T23:59:59+09:00",
                 summary_ko="토스페이 QR 결제 시 배라 쿼터 9,900원",
             ),
-            # Batch 1 Stage 1: post2 추출 (같은 배라 9900원, 추가 팁/링크 포함)
+            # Batch 1 추출: post2 (같은 배라 9900원, 추가 팁/링크 포함)
             RefinedPostResult(
                 is_deal=True,
                 status="ACTIVE",
@@ -68,7 +69,7 @@ def test_3layer_extract_pending_dedup_and_active_merge(repo: HotdealRepository, 
             ),
             # Dedup Run 1: 청크 내부 통합 -> index 1을 index 0에 병합 후 ACTIVE 승격!
             InBatchDedupResult(groups=[InBatchMergeGroup(keep_index=0, merge_indices=[1])]),
-            # Batch 2 Stage 1: post3 추출 (세 번째 배라 중복 글)
+            # Batch 2 추출: post3 (세 번째 배라 중복 글)
             RefinedPostResult(
                 is_deal=True,
                 status="ACTIVE",
@@ -363,7 +364,7 @@ def test_dedup_respects_per_item_topk_and_6h_recent_window_and_skips_unrelated(r
     # 최근 6시간 윈도우로 직교 벡터의 최근 딜도 함께 전달됨
     assert "dc_chicken#recent_cryptic" in db_prompt
 
-    # 3) 최근 6시간 ACTIVE가 없고 모든 ACTIVE와 벡터가 직교인 신규 브랜드 -> Stage 3 LLM 호출 스킵!
+    # 3) 최근 6시간 ACTIVE가 없고 모든 ACTIVE와 벡터가 직교인 신규 브랜드 -> DB 대조 LLM 호출 스킵!
     later = now + timedelta(hours=10)
     repo.save_deal(
         DealRecord(
@@ -441,7 +442,7 @@ def test_expired_pending_and_search_past_excludes_pending(repo: HotdealRepositor
     now = now_kst()
     now_iso = now.isoformat(timespec="seconds")
 
-    # 1) Stage 1에서 이미 만료된 딜 -> PENDING 대신 즉시 EXPIRED 저장
+    # 1) 멀티모달 추출에서 이미 만료된 딜 -> PENDING 대신 즉시 EXPIRED 저장
     fake_ai = FakeGenAIClient(
         responses=[
             RefinedPostResult(
@@ -570,7 +571,7 @@ def test_deterministic_url_dedup_in_pending_and_against_active(repo: HotdealRepo
     assert d1["merged_in_batch"] == 1
     assert repo.get_deal("dc_chicken#1001") is None
     assert repo.get_post("dc_chicken#1001")["deal_id"] == "dc_chicken#1002"
-    # Stage 1 2회만 호출 (Dedup LLM 호출 0회)
+    # 멀티모달 추출 2회만 호출 (Dedup LLM 호출 0회)
     assert len(fake_ai.calls) == 2
 
     p3 = RawPost(
@@ -584,7 +585,7 @@ def test_deterministic_url_dedup_in_pending_and_against_active(repo: HotdealRepo
     d2 = dedup.run()
     assert d2["promoted"] == 0
     assert d2["merged_into_active"] == 1
-    assert len(fake_ai.calls) == 3  # Stage 1 1회만 추가, Dedup LLM 호출 0회
+    assert len(fake_ai.calls) == 3  # 멀티모달 추출 1회만 추가, Dedup LLM 호출 0회
     assert repo.get_deal("dc_chicken#1002")["mention_count"] == 3
     assert repo.get_post("naver_cafe#2001")["deal_id"] == "dc_chicken#1002"
 
@@ -846,6 +847,7 @@ def test_get_dynamodb_resource_uses_aws_default_credential_chain(
 def test_gemini_client_forces_v1beta_api_version(test_settings: Settings):
     cfg = test_settings.model_copy(update={"google_api_key": "dummy-key"})
     client = GeminiClient(settings=cfg)._get_client()
+    assert hasattr(client, "decisions")
     http_opts = client._api_client._http_options
     assert http_opts.api_version == "v1beta"
     assert http_opts.retry_options.attempts == 4
@@ -855,6 +857,130 @@ def test_gemini_client_forces_v1beta_api_version(test_settings: Settings):
     assert cfg3.thinking_level is not None and cfg3.thinking_level.value == "LOW"
     cfg25 = _build_thinking_config("gemini-2.5-flash-lite", "low")
     assert cfg25.thinking_budget == 0
+
+
+def test_gemini_client_evaluate_decisions_multimodal_and_parsing(test_settings: Settings):
+    fake_ai = FakeGenAIClient(
+        decision_responses=[
+            {"is_actionable_deal": 0.91, "is_target_category": 0.82},
+            {"is_actionable_deal": 0.77},  # 누락 키 검증
+        ]
+    )
+    gem = GeminiClient(settings=test_settings, client=fake_ai)
+    images = [
+        EncodedImage(mime_type="image/jpeg", data_b64=base64.b64encode(b"img1").decode()),
+        EncodedImage(mime_type="image/png", data_b64=base64.b64encode(b"img2").decode()),
+        EncodedImage(mime_type="image/jpeg", data_b64=""),  # 빈 데이터 제외
+        EncodedImage(mime_type="image/jpeg", data_b64=base64.b64encode(b"img3").decode()),
+        EncodedImage(mime_type="image/jpeg", data_b64=base64.b64encode(b"img4").decode()),  # 상위 3장 제한
+    ]
+    questions = {
+        "is_actionable_deal": {"type": "noul", "instructions": "딜인가?"},
+        "is_target_category": {"type": "noul", "instructions": "대상인가?"},
+    }
+    probs = gem.evaluate_decisions(prompt="배라 쿼터 할인", questions=questions, images=images)
+    assert probs == {"is_actionable_deal": 0.91, "is_target_category": 0.82}
+
+    call = fake_ai.decision_calls[0]
+    assert call["model"] == "gemini-decision-2"
+    assert call["questions"] == questions
+    assert call["input"][0] == {"type": "text", "text": "배라 쿼터 할인"}
+    # images[:3] 슬라이스 후 빈 data_b64 1건이 제외되어 이미지 2장 전달
+    assert len(call["input"]) == 3
+    assert call["input"][1]["mime_type"] == "image/jpeg"
+    assert call["input"][2]["mime_type"] == "image/png"
+
+    with pytest.raises(RuntimeError, match="is_target_category"):
+        gem.evaluate_decisions(prompt="테스트", questions=questions)
+
+
+def test_decision_gate_service_pass_and_block_reasons(test_settings: Settings):
+    fake_ai = FakeGenAIClient(
+        decision_responses=[
+            {"is_actionable_deal": 0.80, "is_target_category": 0.70, "is_personal_chatter_or_review": 0.20},
+            {"is_actionable_deal": 0.39, "is_target_category": 0.90, "is_personal_chatter_or_review": 0.10},
+            {"is_actionable_deal": 0.90, "is_target_category": 0.39, "is_personal_chatter_or_review": 0.10},
+            {"is_actionable_deal": 0.90, "is_target_category": 0.90, "is_personal_chatter_or_review": 0.60},
+        ]
+    )
+    gate = DecisionGateService(gemini=GeminiClient(settings=test_settings, client=fake_ai))
+    post = RawPost(
+        source="naver_cafe",
+        source_post_id="g1",
+        title="배민 5천원 쿠폰",
+        content="배민에서 5천원 할인 쿠폰 배포합니다.",
+        post_url="https://example.com/g1",
+        posted_at=now_kst_iso(),
+    )
+
+    ok = gate.evaluate(post, now_kst_iso())
+    assert ok.passed is True
+    assert ok.reasons == ()
+    assert "deal=0.80" in ok.format_summary()
+
+    b_deal = gate.evaluate(post, now_kst_iso())
+    assert b_deal.passed is False and any("deal=" in r for r in b_deal.reasons)
+
+    b_cat = gate.evaluate(post, now_kst_iso())
+    assert b_cat.passed is False and any("cat=" in r for r in b_cat.reasons)
+
+    b_rev = gate.evaluate(post, now_kst_iso())
+    assert b_rev.passed is False and any("rev=" in r for r in b_rev.reasons)
+
+
+def test_refiner_decision_gate_blocks_without_calling_extractor_and_keeps_skip_reason_none(
+    repo: HotdealRepository,
+):
+    now_iso = now_kst_iso()
+    fake_ai = FakeGenAIClient(
+        decision_responses=[
+            {"is_actionable_deal": 0.08, "is_target_category": 0.02, "is_personal_chatter_or_review": 0.93},
+        ]
+    )
+    refiner = DealRefinerService(repo=repo, genai_client=fake_ai)
+    post = RawPost(
+        source="dc_chicken",
+        source_post_id="gate_block_1",
+        title="황올 9500원 컷 ㅅㅅㅅ",
+        content="쿠폰이랑 카드할인 겹쳐서 시켜먹었다 개꿀",
+        post_url="https://example.com/gate_block_1",
+        posted_at=now_iso,
+    )
+    stats = refiner.process_batch([post])
+    assert stats["gate_blocked"] == 1
+    assert stats["not_deal"] == 0
+    assert stats["created"] == 0
+    assert fake_ai.calls == []
+    assert len(fake_ai.decision_calls) == 1
+    assert repo.get_pending_deals() == []
+
+    saved_post = repo.get_post("dc_chicken#gate_block_1")
+    assert saved_post is not None
+    assert saved_post["is_deal"] is False
+    assert saved_post.get("skip_reason") is None
+
+    rejected = repo.list_llm_rejected_posts(since_iso="2020-01-01T00:00:00+09:00")
+    assert any(r["post_id"] == "dc_chicken#gate_block_1" for r in rejected)
+
+
+def test_refiner_decision_gate_error_does_not_persist_post_or_call_extractor(repo: HotdealRepository):
+    now_iso = now_kst_iso()
+    fake_ai = FakeGenAIClient(decision_responses=[RuntimeError("decisions boom")])
+    refiner = DealRefinerService(repo=repo, genai_client=fake_ai)
+    post = RawPost(
+        source="naver_cafe",
+        source_post_id="gate_err_1",
+        title="스타벅스 1+1 이벤트",
+        content="스타벅스 아메리카노 1+1 쿠폰 선착순 발급",
+        post_url="https://example.com/gate_err_1",
+        posted_at=now_iso,
+    )
+    stats = refiner.process_batch([post])
+    assert stats["gate_blocked"] == 0
+    assert stats["created"] == 0
+    assert fake_ai.calls == []
+    assert repo.get_post("naver_cafe#gate_err_1") is None
+    assert repo.get_pending_deals() == []
 
 
 def test_gemini_client_embed_texts_model_branches(test_settings: Settings):

@@ -1,4 +1,4 @@
-"""공통 Gemini API 클라이언트 래퍼 (지연 초기화 · v1beta · SDK 내장 HttpRetryOptions)."""
+"""공통 Gemini API 클라이언트 래퍼 (지연 초기화 · v1beta · SDK 내장 HttpRetryOptions · Decisions/Embeddings)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _build_thinking_config(model: str, thinking_level: str) -> types.ThinkingCon
 
 
 class GeminiClient:
-    """refiner · chat_agent가 공용으로 사용하는 Gemini 호출 래퍼."""
+    """decision_gate · extractor · dedup · chat_agent가 공용으로 사용하는 Gemini 호출 래퍼."""
 
     def __init__(self, settings: Settings | None = None, client: Any | None = None):
         self.settings = settings or get_settings()
@@ -62,6 +62,46 @@ class GeminiClient:
             except Exception as exc:
                 logger.warning("Skipping invalid encoded image: %s", exc)
         return contents
+
+    @staticmethod
+    def _build_decision_input(prompt: str, images: Sequence[EncodedImage]) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for img in images[:3]:
+            if img.data_b64:
+                items.append({"type": "image", "data": img.data_b64, "mime_type": img.mime_type})
+        return items
+
+    @staticmethod
+    def _extract_noul_probability(answers: Any, key: str) -> float:
+        entry = answers.get(key) if isinstance(answers, dict) else None
+        if entry is None:
+            raise RuntimeError(f"Decisions API 응답에 answers.{key} 항목이 없습니다.")
+        for field in ("noul", "probability", "value"):
+            raw_val = entry.get(field) if isinstance(entry, dict) else getattr(entry, field, None)
+            if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                return float(raw_val)
+        raise RuntimeError(f"Decisions API answers.{key}에서 확률 필드를 찾지 못했습니다: {entry!r}")
+
+    def evaluate_decisions(
+        self,
+        *,
+        prompt: str,
+        questions: dict[str, dict[str, Any]],
+        images: Sequence[EncodedImage] = (),
+        model: str | None = None,
+    ) -> dict[str, float]:
+        """Gemini Decisions API(`noul`)로 멀티모달 입력에 대한 질문별 yes 확률을 반환합니다."""
+        client = self._get_client()
+        target_model = model or self.settings.gemini_decision_model
+        response = client.decisions.create(
+            model=target_model,
+            input=self._build_decision_input(prompt, images),
+            questions=questions,
+        )
+        answers = getattr(response, "answers", None)
+        if not isinstance(answers, dict):
+            raise RuntimeError("Decisions API 응답에 answers 객체가 없습니다.")
+        return {key: self._extract_noul_probability(answers, key) for key in questions}
 
     def generate_structured(
         self,

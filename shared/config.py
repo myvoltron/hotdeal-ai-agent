@@ -47,6 +47,7 @@ def configure_logging(level: int = logging.INFO) -> None:
 
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_DECISION_MODEL = "gemini-decision-2"
 DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-2"
 DEFAULT_GEMINI_EMBEDDING_DIM = 768
 
@@ -76,6 +77,7 @@ class Settings(BaseSettings):
     # Gemini
     google_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_decision_model: str = DEFAULT_GEMINI_DECISION_MODEL
     gemini_chat_model: str = ""
     gemini_embedding_model: str = DEFAULT_GEMINI_EMBEDDING_MODEL
     gemini_embedding_dim: int = DEFAULT_GEMINI_EMBEDDING_DIM
@@ -99,6 +101,8 @@ class Settings(BaseSettings):
     def _apply_model_defaults(self) -> Settings:
         if not self.gemini_model:
             object.__setattr__(self, "gemini_model", DEFAULT_GEMINI_MODEL)
+        if not self.gemini_decision_model:
+            object.__setattr__(self, "gemini_decision_model", DEFAULT_GEMINI_DECISION_MODEL)
         if not self.gemini_chat_model:
             object.__setattr__(self, "gemini_chat_model", self.gemini_model)
         if not self.gemini_embedding_model:
